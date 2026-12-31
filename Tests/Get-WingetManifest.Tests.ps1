@@ -6,6 +6,7 @@ Describe "Get-WingetManifest and Select-WingetManifestInstaller" {
         . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
         . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
         . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
         . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
     }
 
@@ -165,5 +166,46 @@ Installers:
 
         $missingArch = Select-WingetManifestInstaller -Manifest $manifest -Architecture 'arm64' -Scope 'machine'
         $missingArch | Should -BeNullOrEmpty
+    }
+
+    It "Should load a single merged manifest file via -ManifestPath and honor POWERPACKER_WINGET_PKGS_PATH except on custom -Source" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $previousEnv = $env:POWERPACKER_WINGET_PKGS_PATH
+        try {
+            $mergedPath = Join-Path $root 'Contoso.Single.yaml'
+            $pkgDir = Join-Path $root 'manifests\c\Contoso\Single\2.0.0'
+            New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+            $mergedYaml = @"
+PackageIdentifier: Contoso.Single
+PackageVersion: 2.0.0
+PackageName: Contoso Single
+Publisher: Contoso
+InstallerType: msi
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/single-2.0.0.msi
+  InstallerSha256: 5555555555555555555555555555555555555555555555555555555555555555
+"@
+            Set-Content -LiteralPath $mergedPath -Value $mergedYaml
+            Set-Content -LiteralPath (Join-Path $pkgDir 'Contoso.Single.yaml') -Value $mergedYaml
+
+            $fromFile = Get-WingetManifest -ManifestPath $mergedPath
+            $fromFile.ManifestSource | Should -Be 'local-path'
+            $fromFile.PackageIdentifier | Should -Be 'Contoso.Single'
+            $fromFile.Installers.Count | Should -Be 1
+
+            $env:POWERPACKER_WINGET_PKGS_PATH = $root
+            $fromEnv = Get-WingetManifest -Id 'Contoso.Single'
+            $fromEnv.ManifestSource | Should -Be 'local-winget-pkgs'
+            $fromEnv.PackageVersion | Should -Be '2.0.0'
+
+            { Get-WingetManifest -Id 'Contoso.Single' -Source 'private-corp' } | Should -Throw '*custom WinGet source*'
+        }
+        finally {
+            $env:POWERPACKER_WINGET_PKGS_PATH = $previousEnv
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
     }
 }

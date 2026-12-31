@@ -1,3 +1,25 @@
+function Test-WingetManifestHasProperty {
+    param(
+        [AllowNull()]$Map,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    if ($null -eq $Map) {
+        return $false
+    }
+
+    if ($Map -is [System.Collections.IDictionary]) {
+        foreach ($key in $Map.Keys) {
+            if ([string]$key -ieq $Name) {
+                return $true
+            }
+        }
+        return $false
+    }
+
+    return ($null -ne $Map.PSObject.Properties[$Name])
+}
+
 function Get-WingetManifestProperty {
     param(
         [AllowNull()]$Map,
@@ -371,23 +393,23 @@ function ConvertFrom-WingetManifest {
             $customSwitch = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $switches -Name 'Custom')
         }
 
-        $entrySuccessCodesRaw = Get-WingetManifestProperty -Map $entry -Name 'InstallerSuccessCodes'
-        $successCodes = if ($null -ne $entrySuccessCodesRaw) {
-            ConvertTo-WingetSuccessCodesList -Codes $entrySuccessCodesRaw
+        $hasEntrySuccessCodes = Test-WingetManifestHasProperty -Map $entry -Name 'InstallerSuccessCodes'
+        $successCodes = if ($hasEntrySuccessCodes) {
+            ConvertTo-WingetSuccessCodesList -Codes (Get-WingetManifestProperty -Map $entry -Name 'InstallerSuccessCodes')
         } else {
             @($topSuccessCodes)
         }
 
-        $entryReturnCodesRaw = Get-WingetManifestProperty -Map $entry -Name 'ExpectedReturnCodes'
-        $returnCodes = if ($null -ne $entryReturnCodesRaw) {
-            ConvertTo-WingetExpectedReturnCodesList -Entries $entryReturnCodesRaw
+        $hasEntryReturnCodes = Test-WingetManifestHasProperty -Map $entry -Name 'ExpectedReturnCodes'
+        $returnCodes = if ($hasEntryReturnCodes) {
+            ConvertTo-WingetExpectedReturnCodesList -Entries (Get-WingetManifestProperty -Map $entry -Name 'ExpectedReturnCodes')
         } else {
             @($topReturnCodes)
         }
 
-        $entryArpRaw = Get-WingetManifestProperty -Map $entry -Name 'AppsAndFeaturesEntries'
-        $arpEntries = if ($null -ne $entryArpRaw) {
-            ConvertTo-WingetAppsAndFeaturesList -Entries $entryArpRaw
+        $hasEntryArp = Test-WingetManifestHasProperty -Map $entry -Name 'AppsAndFeaturesEntries'
+        $arpEntries = if ($hasEntryArp) {
+            ConvertTo-WingetAppsAndFeaturesList -Entries (Get-WingetManifestProperty -Map $entry -Name 'AppsAndFeaturesEntries')
         } else {
             @($topArpEntries)
         }
@@ -426,19 +448,28 @@ function ConvertFrom-WingetManifest {
         $nestedTypeRaw = if ($entryNestedType) { $entryNestedType } else { $topNestedType }
         $nestedInstallerType = if ($nestedTypeRaw) { $nestedTypeRaw.ToLowerInvariant() } else { $null }
 
-        $entryNestedFilesRaw = Get-WingetManifestProperty -Map $entry -Name 'NestedInstallerFiles'
-        $nestedFiles = if ($null -ne $entryNestedFilesRaw) {
-            ConvertTo-WingetNestedInstallerFilesList -NestedFiles $entryNestedFilesRaw
+        $hasEntryNestedFiles = Test-WingetManifestHasProperty -Map $entry -Name 'NestedInstallerFiles'
+        $nestedFiles = if ($hasEntryNestedFiles) {
+            ConvertTo-WingetNestedInstallerFilesList -NestedFiles (Get-WingetManifestProperty -Map $entry -Name 'NestedInstallerFiles')
         } else {
             @($topNestedFiles)
         }
         $nestedRelativePath = if ($nestedFiles.Count -gt 0) { $nestedFiles[0].RelativeFilePath } else { $null }
 
         $entryDepsRaw = Get-WingetManifestProperty -Map $entry -Name 'Dependencies'
-        $packageDependencies = if ($null -ne $entryDepsRaw) {
+        $hasEntryPkgDeps = ($null -ne $entryDepsRaw) -and (Test-WingetManifestHasProperty -Map $entryDepsRaw -Name 'PackageDependencies')
+        $packageDependencies = if ($hasEntryPkgDeps) {
             ConvertTo-WingetPackageDependenciesList -DependenciesNode $entryDepsRaw
         } else {
             @($topDependencies)
+        }
+
+        $silentSwitchPlausible = $true
+        $silentSwitchWarnings = @()
+        if (-not [string]::IsNullOrWhiteSpace($silentSwitch) -and (Get-Command -Name 'Test-WingetSilentSwitchPlausible' -ErrorAction SilentlyContinue)) {
+            $plausibility = Test-WingetSilentSwitchPlausible -Switch $silentSwitch -InstallerUrl $url -InstallerType $installerType -Architecture ([string]$arch)
+            $silentSwitchPlausible = [bool]$plausibility.Plausible
+            $silentSwitchWarnings = @($plausibility.Reasons)
         }
 
         $entryUpgradeBehavior = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $entry -Name 'UpgradeBehavior')
@@ -458,6 +489,8 @@ function ConvertFrom-WingetManifest {
             ReleaseDate                 = $releaseDate
             InstallerSwitches           = $switches
             SilentSwitch                = $silentSwitch
+            SilentSwitchPlausible       = $silentSwitchPlausible
+            SilentSwitchWarnings        = @($silentSwitchWarnings)
             CustomSwitch                = $customSwitch
             InstallerSuccessCodes       = @($successCodes)
             ExpectedReturnCodes         = @($returnCodes)

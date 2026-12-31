@@ -285,12 +285,12 @@ function ConvertFrom-YamlScalar {
 
     if ($cleaned.StartsWith('[') -and $cleaned.EndsWith(']')) {
         $inner = $cleaned.Substring(1, $cleaned.Length - 2).Trim()
-        if ([string]::IsNullOrEmpty($inner)) { return @() }
+        if ([string]::IsNullOrEmpty($inner)) { return , @() }
         $list = [System.Collections.Generic.List[object]]::new()
         foreach ($part in (Split-YamlFlowElements -Inner $inner)) {
             $list.Add((ConvertFrom-YamlScalar -Text $part))
         }
-        return @($list)
+        return , @($list)
     }
 
     if ($cleaned.StartsWith('{') -and $cleaned.EndsWith('}')) {
@@ -339,34 +339,54 @@ function Read-YamlBlockScalar {
     )
 
     $folded = $Indicator.StartsWith('>')
-    $chomp = if ($Indicator.EndsWith('-')) { 'strip' } elseif ($Indicator.EndsWith('+')) { 'keep' } else { 'clip' }
+    $chomp = if ($Indicator.Contains('-')) { 'strip' } elseif ($Indicator.Contains('+')) { 'keep' } else { 'clip' }
+
+    $explicitIndent = $null
+    $indentMatch = [regex]::Match($Indicator, '([1-9])')
+    if ($indentMatch.Success) {
+        $explicitIndent = $ParentIndent + [int]$indentMatch.Groups[1].Value
+    }
 
     $startEntry = $State.Entries[$State.Pos - 1]
-    $blockIndent = $null
-    $lastLineNo = $startEntry.LineNo
+    $blockIndent = $explicitIndent
     $collected = [System.Collections.Generic.List[string]]::new()
+    $lineIdx = $startEntry.LineNo + 1
+    $lastConsumedLineNo = $startEntry.LineNo
 
-    while ($State.Pos -lt $State.Entries.Count) {
-        $next = $State.Entries[$State.Pos]
-        if ($next.Indent -le $ParentIndent) {
+    while ($lineIdx -lt $State.RawLines.Count) {
+        $rawLine = $State.RawLines[$lineIdx]
+        if ([string]::IsNullOrWhiteSpace($rawLine)) {
+            $collected.Add('')
+            $lastConsumedLineNo = $lineIdx
+            $lineIdx++
+            continue
+        }
+
+        $lineIndent = 0
+        while ($lineIndent -lt $rawLine.Length -and $rawLine[$lineIndent] -eq ' ') {
+            $lineIndent++
+        }
+
+        if ($lineIndent -le $ParentIndent) {
             break
         }
 
         if ($null -eq $blockIndent) {
-            $blockIndent = $next.Indent
+            $blockIndent = $lineIndent
         }
 
-        # Preserve blank lines between block lines
-        for ($blankIdx = $lastLineNo + 1; $blankIdx -lt $next.LineNo; $blankIdx++) {
-            if ($State.RawLines[$blankIdx].Trim().Length -eq 0) {
-                $collected.Add('')
-            }
-        }
+        $sliceStart = [Math]::Min($blockIndent, $rawLine.Length)
+        $collected.Add($rawLine.Substring($sliceStart))
+        $lastConsumedLineNo = $lineIdx
+        $lineIdx++
+    }
 
-        $sliceStart = [Math]::Min($blockIndent, $next.Raw.Length)
-        $collected.Add($next.Raw.Substring($sliceStart))
-        $lastLineNo = $next.LineNo
+    while ($State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].LineNo -le $lastConsumedLineNo) {
         $State.Pos++
+    }
+
+    while ($collected.Count -gt 0 -and $collected[$collected.Count - 1] -eq '' -and $chomp -ne 'keep') {
+        $collected.RemoveAt($collected.Count - 1)
     }
 
     $text = if ($folded) {
@@ -446,7 +466,7 @@ function Read-SimpleYamlSequence {
             $itemIndent = $SeqIndent + 2
             $rawValClean = (Remove-YamlInlineComment -Text $kv.RawValue).Trim()
 
-            if ($rawValClean -match '^[|>][+-]?$') {
+            if ($rawValClean -match '^[|>](?:[1-9][+-]?|[+-]?[1-9]?)$') {
                 $itemMap[$kv.Key] = Read-YamlBlockScalar -State $State -ParentIndent $itemIndent -Indicator $rawValClean
             }
             elseif ([string]::IsNullOrEmpty($rawValClean)) {
@@ -512,7 +532,7 @@ function Read-SimpleYamlMapping {
         $State.Pos++
         $rawValClean = (Remove-YamlInlineComment -Text $kv.RawValue).Trim()
 
-        if ($rawValClean -match '^[|>][+-]?$') {
+        if ($rawValClean -match '^[|>](?:[1-9][+-]?|[+-]?[1-9]?)$') {
             $map[$kv.Key] = Read-YamlBlockScalar -State $State -ParentIndent $MapIndent -Indicator $rawValClean
             continue
         }

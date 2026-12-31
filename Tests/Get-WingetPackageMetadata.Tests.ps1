@@ -53,6 +53,7 @@ Installer:
         . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
         . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
         . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
         . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
 
         $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
@@ -83,5 +84,35 @@ Installers:
         finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
+    }
+
+    It "Should fall back to winget show when structured manifest lookup fails for a custom source" {
+        . "$PSScriptRoot/../Private/ConvertFrom-SimpleYaml.ps1"
+        . "$PSScriptRoot/../Private/Compare-WingetVersion.ps1"
+        . "$PSScriptRoot/../Private/Resolve-WingetInstallerNormalization.ps1"
+        . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
+        . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
+        . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
+        . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
+
+        function Resolve-WingetPackageId { param([string]$Id) return $Id }
+        function winget {
+            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+            $global:LASTEXITCODE = 0
+@"
+Found Contoso Private [Contoso.Private]
+Version: 1.0.0
+Publisher: Contoso
+Installer:
+  Installer Type: msi
+  Installer Url: https://internal.contoso.test/private.msi
+  Installer SHA256: 6666666666666666666666666666666666666666666666666666666666666666
+"@
+        }
+
+        $result = Get-WingetPackageMetadata -Id 'Contoso.Private' -Source 'corp-private' -Scope 'machine'
+        $result.MetadataSource | Should -Be 'winget-show'
+        $result.InstallerUrl | Should -Be 'https://internal.contoso.test/private.msi'
     }
 }

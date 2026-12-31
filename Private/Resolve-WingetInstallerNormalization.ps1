@@ -98,12 +98,7 @@ function Resolve-WingetInstallScope {
         return $null
     }
 
-    $normalized = $Scope.Trim().ToLowerInvariant()
-    if ($normalized -in @('user', 'machine')) {
-        return $normalized
-    }
-
-    return $normalized
+    return $Scope.Trim().ToLowerInvariant()
 }
 
 function Test-WingetSilentSwitchPlausible {
@@ -150,7 +145,7 @@ function Test-WingetSilentSwitchPlausible {
     if (-not $usesPlaceholder -and -not [string]::IsNullOrWhiteSpace($installerFile)) {
         foreach ($match in [regex]::Matches($Switch, '(?i)([\w\-\+\.]+\.(?:msi|exe))')) {
             $refName = $match.Groups[1].Value
-            if ($refName -match '(?i)^msiexec$') { continue }
+            if ($refName -match '(?i)^msiexec(?:\.exe)?$') { continue }
 
             $switchBase = $refName.ToLowerInvariant()
             $installerBase = $installerFile.ToLowerInvariant()
@@ -175,7 +170,7 @@ function Test-WingetSilentSwitchPlausible {
     if (-not [string]::IsNullOrWhiteSpace($Architecture) -and -not $usesPlaceholder) {
         $arch = $Architecture.Trim().ToLowerInvariant()
         $switchLower = $Switch.ToLowerInvariant()
-        if ($arch -eq 'arm64' -and $switchLower -match '(?<![a-z])x64(?![a-z])' -and $installerFile -notmatch '(?i)arm64|aarch64') {
+        if ($arch -eq 'arm64' -and $switchLower -match '(?<![a-z])x64(?![a-z])' -and $installerFile -notmatch '(?i)x64|amd64') {
             $reasons.Add('Switch references x64 but installer architecture is arm64.')
         }
         if ($arch -eq 'x86' -and $switchLower -match '(?<![a-z])x64(?![a-z])' -and $installerFile -notmatch '(?i)x64|amd64|64-bit') {

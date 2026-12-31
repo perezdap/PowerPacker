@@ -7,6 +7,7 @@ Describe "New-PowerPackerPackage" {
         . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
         . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
         . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
         . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
         . "$PSScriptRoot/../Private/ConvertFrom-WingetShowOutput.ps1"
         . "$PSScriptRoot/../Private/Assert-InstallerSha256.ps1"
@@ -185,6 +186,105 @@ PackageName: Contoso App
             $metadata.InstallerMetadataByArchitecture.X64.PackageDependencies[0].PackageIdentifier | Should -Be 'Microsoft.VCRedist.2015+.x64'
             $metadata.Installer.SilentSwitch | Should -Be '/VERYSILENT /NORESTART'
             $metadata.Installer.ProductCode | Should -Be 'ContosoApp_is1'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) {
+                Remove-Item -LiteralPath $root -Recurse -Force
+            }
+        }
+    }
+
+    It "Should enrich fallback winget-show metadata from the downloaded YAML manifest only when SHA256 matches" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $templateRoot = Join-Path $root 'template'
+        $artifactRoot = Join-Path $root 'artifacts'
+        $definitionPath = Join-Path $root 'contoso-fallback.md'
+        $scriptPath = Join-Path $root 'generated-script.ps1'
+        $zipPath = Join-Path $root 'PSAppDeployToolkit_Template_v4.zip'
+
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $templateRoot 'Files'), (Join-Path $templateRoot 'SupportFiles') | Out-Null
+            Set-Content -LiteralPath (Join-Path $templateRoot 'Invoke-AppDeployToolkit.ps1') -Value "Write-Host 'template'"
+            Compress-Archive -Path (Join-Path $templateRoot '*') -DestinationPath $zipPath -Force
+
+            Set-Content -LiteralPath $definitionPath -Value @"
+---
+winget_id: Contoso.Fallback
+name: Contoso Fallback
+architecture: x64
+---
+
+# Install
+Install silently.
+"@
+            Set-Content -LiteralPath $scriptPath -Value "Write-Host 'generated'"
+
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-show'
+                    RawOutput             = 'mock winget show output'
+                    PackageName           = 'Contoso Fallback'
+                    WingetId              = 'Contoso.Fallback'
+                    RequestedId           = 'Contoso.Fallback'
+                    ResolvedId            = 'Contoso.Fallback'
+                    Version               = '2.0.0'
+                    Publisher             = 'Contoso'
+                    InstallerType         = 'inno'
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = 'https://contoso.test/fallback-machine-x64.exe'
+                    InstallerSha256       = '9999999999999999999999999999999999999999999999999999999999999999'
+                    Scope                 = 'machine'
+                }
+            }
+
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'Contoso_Fallback_2.0.0_x64.exe'
+                $manifestOut = Join-Path $Directory 'Contoso.Fallback.yaml'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+                Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: Contoso.Fallback
+PackageVersion: 2.0.0
+PackageName: Contoso Fallback
+Publisher: Contoso
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: user
+  InstallerUrl: https://contoso.test/fallback-user-x64.exe
+  InstallerSha256: 8888888888888888888888888888888888888888888888888888888888888888
+  InstallerSwitches:
+    Silent: /WRONGUSER
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/fallback-machine-x64.exe
+  InstallerSha256: 9999999999999999999999999999999999999999999999999999999999999999
+  InstallerSwitches:
+    Silent: /VERYSILENT /ALLUSERS
+  ProductCode: ContosoFallbackMachine_is1
+"@
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @($manifestOut)
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $result = New-PowerPackerPackage `
+                -DefinitionPath $definitionPath `
+                -DeployScriptPath $scriptPath `
+                -OutputDirectory $artifactRoot `
+                -PsadtTemplateZipPath $zipPath `
+                -Force
+
+            $metadata = Get-Content -LiteralPath $result.MetadataPath -Raw | ConvertFrom-Json
+            $metadata.InstallerMetadataByArchitecture.X64.MetadataSource | Should -Be 'winget-manifest'
+            $metadata.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/VERYSILENT /ALLUSERS'
+            $metadata.InstallerMetadataByArchitecture.X64.ProductCode | Should -Be 'ContosoFallbackMachine_is1'
+            $metadata.Installer.SilentSwitch | Should -Be '/VERYSILENT /ALLUSERS'
         }
         finally {
             if (Test-Path -LiteralPath $root) {

@@ -151,6 +151,8 @@ function Select-WingetManifestInstaller {
         Scope                       = $selected.Scope
         InstallerSwitches           = $selected.InstallerSwitches
         SilentSwitch                = $selected.SilentSwitch
+        SilentSwitchPlausible       = if ($selected.PSObject.Properties['SilentSwitchPlausible']) { $selected.SilentSwitchPlausible } else { $true }
+        SilentSwitchWarnings        = if ($selected.PSObject.Properties['SilentSwitchWarnings']) { @($selected.SilentSwitchWarnings) } else { @() }
         CustomSwitch                = $selected.CustomSwitch
         InstallerSuccessCodes       = @($selected.InstallerSuccessCodes)
         ExpectedReturnCodes         = @($selected.ExpectedReturnCodes)

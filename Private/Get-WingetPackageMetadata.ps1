@@ -15,14 +15,16 @@ function Get-WingetPackageMetadata {
 
         [string]$ManifestPath,
         [string]$WingetPkgsPath,
-        [pscustomobject]$Manifest
+        [pscustomobject]$Manifest,
+        [switch]$SkipManifestLookup
     )
 
     $hasExplicitManifestSource = (-not [string]::IsNullOrWhiteSpace($ManifestPath)) -or
         (-not [string]::IsNullOrWhiteSpace($WingetPkgsPath)) -or
         ($null -ne $Manifest)
 
-    if ((Get-Command -Name 'Get-WingetManifest' -ErrorAction SilentlyContinue) -and
+    if (-not $SkipManifestLookup -and
+        (Get-Command -Name 'Get-WingetManifest' -ErrorAction SilentlyContinue) -and
         (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
         $loadedManifest = $Manifest
         if ($null -eq $loadedManifest) {

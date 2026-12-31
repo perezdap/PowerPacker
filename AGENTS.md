@@ -258,7 +258,7 @@ Never hardcode version-specific uninstall paths. Always:
 
 Compare these three things together — they must all describe the same installer variant:
 - Downloaded file in `Files\`
-- Saved WinGet manifest in `SupportFiles\PowerPacker\winget-show.txt`
+- Saved WinGet manifest in `SupportFiles\PowerPacker\winget-manifest.installer.yaml` (or `winget-show-<arch>.txt` for fallback builds)
 - `SupportFiles\PowerPacker\artifact-metadata.json` (URL, SHA256, Scope)
 
 ### Scratch vs. Tracked Files

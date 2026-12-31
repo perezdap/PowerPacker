@@ -92,6 +92,7 @@ Describe "Resolve-WingetArchitectures" {
         . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
         . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
         . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
         . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
 
         $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
@@ -132,5 +133,41 @@ Installers:
         finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
+    }
+
+    It "Should attempt structured manifest lookup only once when falling back to per-architecture probing" {
+        . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
+        $script:manifestCalls = 0
+        $script:skipFlagSeen = @()
+
+        function Get-WingetManifest {
+            param([string]$Id, [string]$Source)
+            $script:manifestCalls++
+            throw "Unavailable"
+        }
+
+        function Get-WingetPackageMetadata {
+            param([string]$Id, [string]$Architecture, [switch]$SkipManifestLookup)
+            $script:skipFlagSeen += [bool]$SkipManifestLookup
+            if ($Architecture -eq 'x64') {
+                return [pscustomobject]@{
+                    RawOutput       = 'mock-x64'
+                    InstallerUrl    = 'https://example.test/fallback-x64.msi'
+                    InstallerSha256 = '7777777777777777777777777777777777777777777777777777777777777777'
+                    InstallerType   = 'msi'
+                    Version         = '1.0.0'
+                    ResolvedId      = $Id
+                }
+            }
+            throw "No installer for $Architecture"
+        }
+
+        . "$PSScriptRoot/../Private/Resolve-WingetArchitectures.ps1"
+
+        $result = Resolve-WingetArchitectures -Id 'Contoso.Fallback' -Source 'corp-private'
+        $script:manifestCalls | Should -Be 1
+        $script:skipFlagSeen | Should -Not -Contain $false
+        $result.Items.Count | Should -Be 1
+        $result.Items[0].CanonicalLabel | Should -Be 'X64'
     }
 }

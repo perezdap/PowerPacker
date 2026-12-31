@@ -85,7 +85,8 @@ function New-PowerPackerPackage {
                 'InstallerSuccessCodes',
                 'ExpectedReturnCodes',
                 'AppsAndFeaturesEntries',
-                'PackageDependencies'
+                'PackageDependencies',
+                'SilentSwitchWarnings'
             )) {
             $arr = @(Get-MetadataOptionalProperty -Object $SourceMetadata -PropertyName $arrayProp | Where-Object { $null -ne $_ })
             if ($arr.Count -gt 0) {
@@ -204,11 +205,10 @@ function New-PowerPackerPackage {
             }
             else {
                 $lockedMetadata = Get-WingetPackageMetadata @wingetMetadataParams -Architecture $architecturePolicy
-                $canonicalLabel = switch ($architecturePolicy) {
-                    'x64' { 'X64' }
-                    'x86' { 'X86' }
-                    'arm64' { 'ARM64' }
-                    default { 'X64' }
+                $canonicalLabel = if (Get-Command -Name 'ConvertTo-CanonicalArchitectureLabel' -ErrorAction SilentlyContinue) {
+                    ConvertTo-CanonicalArchitectureLabel -Architecture $architecturePolicy
+                } else {
+                    $architecturePolicy.ToUpperInvariant()
                 }
 
                 $wingetArchitectureJobs = @(
@@ -313,18 +313,38 @@ function New-PowerPackerPackage {
                     (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
                     try {
                         $downloadedManifest = ConvertFrom-WingetManifest -InstallerYamlPath $jobDownload.ManifestFiles[0]
-                        $enrichParams = @{
-                            Manifest     = $downloadedManifest
-                            RequestedId  = $definition.winget_id
-                            Architecture = $job.WingetArchitecture
+                        $expectedShaLower = ([string]$jobMetadata.InstallerSha256).Trim().ToLowerInvariant()
+                        $expectedUrl = [string]$jobMetadata.InstallerUrl
+
+                        $matchedInstaller = @($downloadedManifest.Installers | Where-Object {
+                            -not [string]::IsNullOrWhiteSpace($expectedShaLower) -and
+                            ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower
+                        } | Select-Object -First 1)
+
+                        if (-not $matchedInstaller -and -not [string]::IsNullOrWhiteSpace($expectedUrl)) {
+                            $matchedInstaller = @($downloadedManifest.Installers | Where-Object {
+                                [string]$_.InstallerUrl -eq $expectedUrl
+                            } | Select-Object -First 1)
                         }
-                        if ($Scope) { $enrichParams.Scope = $Scope }
-                        if ($InstallerType) { $enrichParams.InstallerType = $InstallerType }
-                        if ($Locale) { $enrichParams.Locale = $Locale }
-                        $enriched = Select-WingetManifestInstaller @enrichParams
-                        if ($null -ne $enriched) {
-                            $jobMetadata = $enriched
-                            $job.Metadata = $enriched
+
+                        if ($matchedInstaller) {
+                            $matchedManifest = [pscustomobject]@{
+                                PackageIdentifier = $downloadedManifest.PackageIdentifier
+                                PackageVersion    = $downloadedManifest.PackageVersion
+                                PackageName       = $downloadedManifest.PackageName
+                                Publisher         = $downloadedManifest.Publisher
+                                Moniker           = $downloadedManifest.Moniker
+                                DefaultLocale     = $downloadedManifest.DefaultLocale
+                                ReleaseDate       = $downloadedManifest.ReleaseDate
+                                Installers        = @($matchedInstaller)
+                                RawInstallerYaml  = $downloadedManifest.RawInstallerYaml
+                                RawLocaleYaml     = $downloadedManifest.RawLocaleYaml
+                            }
+                            $enriched = Select-WingetManifestInstaller -Manifest $matchedManifest -RequestedId $definition.winget_id
+                            if ($null -ne $enriched) {
+                                $jobMetadata = $enriched
+                                $job.Metadata = $enriched
+                            }
                         }
                     }
                     catch {

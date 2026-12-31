@@ -29,8 +29,11 @@ function Resolve-WingetArchitectures {
     $hasExplicitManifestSource = (-not [string]::IsNullOrWhiteSpace($ManifestPath)) -or
         (-not [string]::IsNullOrWhiteSpace($WingetPkgsPath))
 
+    $manifestLookupAttempted = $false
+
     if ((Get-Command -Name 'Get-WingetManifest' -ErrorAction SilentlyContinue) -and
         (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
+        $manifestLookupAttempted = $true
         $manifestParams = @{
             Id = $Id
         }
@@ -115,6 +118,10 @@ function Resolve-WingetArchitectures {
 
         if ($Scope) {
             $metadataParams.Scope = $Scope
+        }
+
+        if ($manifestLookupAttempted) {
+            $metadataParams.SkipManifestLookup = $true
         }
 
         try {

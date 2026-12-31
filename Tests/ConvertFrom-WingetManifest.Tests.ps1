@@ -191,10 +191,59 @@ Installers:
         $badMsiExec = Test-WingetSilentSwitchPlausible -Switch 'msiexec /i setup.msi /qn' -InstallerUrl 'https://example.test/setup.exe' -InstallerType 'exe'
         $badMsiExec.Plausible | Should -Be $false
 
+        $goodMsiExec = Test-WingetSilentSwitchPlausible -Switch 'msiexec.exe /i setup.msi /qn' -InstallerUrl 'https://example.test/setup.msi' -InstallerType 'msi'
+        $goodMsiExec.Plausible | Should -Be $true
+
         $badArch = Test-WingetSilentSwitchPlausible -Switch 'app-x64.exe /S' -InstallerUrl 'https://example.test/app-arm64.exe' -InstallerType 'exe' -Architecture 'arm64'
         $badArch.Plausible | Should -Be $false
 
+        $badArchFlag = Test-WingetSilentSwitchPlausible -Switch '/S /arch=x64' -InstallerUrl 'https://example.test/app-arm64.exe' -InstallerType 'exe' -Architecture 'arm64'
+        $badArchFlag.Plausible | Should -Be $false
+
         $goodInno = Test-WingetSilentSwitchPlausible -Switch '/VERYSILENT /NORESTART' -InstallerUrl 'https://example.test/setup-x64.exe' -InstallerType 'inno' -Architecture 'x64'
         $goodInno.Plausible | Should -Be $true
+    }
+
+    It "Should preserve empty list overrides, block scalar headings, and root PackageDependencies when entry sets WindowsFeatures" {
+        $installerYaml = @"
+PackageIdentifier: Contoso.EdgeCases
+PackageVersion: 1.0.0
+PackageName: Contoso Edge Cases
+Publisher: Contoso
+InstallerType: msi
+InstallerSuccessCodes: [3010, 1641]
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.DotNet.Runtime.8
+Installers:
+- Architecture: x64
+  InstallerUrl: https://downloads.contoso.test/edge-x64.msi
+  InstallerSha256: 4444444444444444444444444444444444444444444444444444444444444444
+  InstallerSuccessCodes: []
+  Dependencies:
+    WindowsFeatures:
+    - NetFx3
+"@
+
+        $localeYaml = @"
+PackageIdentifier: Contoso.EdgeCases
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Contoso
+PackageName: Contoso Edge Cases
+ReleaseNotes: |
+  # Release Highlights
+  ---
+  Fixed parser edge case.
+"@
+
+        $parsed = ConvertFrom-WingetManifest -InstallerYaml $installerYaml -LocaleYaml $localeYaml -ForceBuiltInYamlParser
+        $parsed.Installers[0].InstallerSuccessCodes.Count | Should -Be 0
+        $parsed.Installers[0].PackageDependencies.Count | Should -Be 1
+        $parsed.Installers[0].PackageDependencies[0].PackageIdentifier | Should -Be 'Microsoft.DotNet.Runtime.8'
+
+        $localeMap = ConvertFrom-SimpleYaml -Yaml $localeYaml -ForceBuiltIn
+        $localeMap['ReleaseNotes'] | Should -Match '# Release Highlights'
+        $localeMap['ReleaseNotes'] | Should -Match '---'
     }
 }
