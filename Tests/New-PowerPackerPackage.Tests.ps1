@@ -836,6 +836,98 @@ Installers:
             $resRenamed = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
             $metaRenamed = Get-Content -LiteralPath $resRenamed.MetadataPath -Raw | ConvertFrom-Json
             $metaRenamed.Installer.WingetId | Should -Be 'NewVendor.NewApp'
+
+            # F15: Downloaded manifest with conflicting PackageVersion must not overwrite resolved version
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-show'
+                    RawOutput             = 'mock winget show output'
+                    PackageName           = 'Renamed App'
+                    WingetId              = 'OldVendor.OldApp'
+                    RequestedId           = 'OldVendor.OldApp'
+                    ResolvedId            = 'OldVendor.OldApp'
+                    Version               = '2.0.0'
+                    Publisher             = 'OldVendor'
+                    InstallerType         = 'inno'
+                    InstallerLocale       = 'de-DE'
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = 'https://contoso.test/Setup-X64.exe'
+                    InstallerSha256       = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+                    Scope                 = 'machine'
+                }
+            }
+            $script:fallbackCase = 'version-mismatch'
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'App_2.0.0_x64.exe'
+                $manifestOut = Join-Path $Directory 'App.yaml'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+
+                if ($script:fallbackCase -eq 'version-mismatch') {
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: OldVendor.OldApp
+PackageVersion: 1.0.0
+PackageName: Renamed App
+Publisher: OldVendor
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerLocale: de-DE
+  InstallerUrl: https://contoso.test/Setup-X64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /OLDVERSION
+"@
+                }
+                else {
+                    # F16: Caller passed -Locale de, winget show resolved de-DE; manifest has both neutral and de-DE
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: OldVendor.OldApp
+PackageVersion: 2.0.0
+PackageName: Renamed App
+Publisher: OldVendor
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/Setup-X64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /NEUTRAL
+- Architecture: x64
+  Scope: machine
+  InstallerLocale: de-DE
+  InstallerUrl: https://contoso.test/Setup-X64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /GERMAN
+"@
+                }
+
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @($manifestOut)
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $resVer = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Locale 'de' -Force
+            $metaVer = Get-Content -LiteralPath $resVer.MetadataPath -Raw | ConvertFrom-Json
+            $metaVer.InstallerMetadataByArchitecture.X64.ResolvedVersion | Should -Be '2.0.0'
+            $metaVer.InstallerMetadataByArchitecture.X64.MetadataSource | Should -Be 'winget-show'
+            $metaVer.InstallerMetadataByArchitecture.X64.PSObject.Properties['SilentSwitch'] | Should -BeNullOrEmpty
+
+            # F16: Resolved de-DE must outrank requested 'de' and pick /GERMAN over /NEUTRAL
+            $script:fallbackCase = 'locale-prefix'
+            $resLoc = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Locale 'de' -Force
+            $metaLoc = Get-Content -LiteralPath $resLoc.MetadataPath -Raw | ConvertFrom-Json
+            $metaLoc.InstallerMetadataByArchitecture.X64.ResolvedVersion | Should -Be '2.0.0'
+            $metaLoc.InstallerMetadataByArchitecture.X64.InstallerLocale | Should -Be 'de-DE'
+            $metaLoc.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/GERMAN'
         }
         finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

@@ -336,12 +336,21 @@ function New-PowerPackerPackage {
                         $idMatches = (-not [string]::IsNullOrWhiteSpace($manifestPkgId)) -and
                             ($manifestPkgId.Trim() -ieq $expectedEnrichmentId.Trim())
 
-                        if ($idMatches) {
+                        $expectedVersion = [string]$jobMetadata.Version
+                        $manifestVersion = [string]$downloadedManifest.PackageVersion
+                        $versionMatches = [string]::IsNullOrWhiteSpace($expectedVersion) -or
+                            [string]::IsNullOrWhiteSpace($manifestVersion) -or
+                            ($manifestVersion.Trim() -ieq $expectedVersion.Trim())
+
+                        if ($idMatches -and $versionMatches) {
                             $expectedShaLower = ([string]$jobMetadata.InstallerSha256).Trim().ToLowerInvariant()
                             $expectedUrl = [string]$jobMetadata.InstallerUrl
-                            $enrichmentScope = if ($Scope) { $Scope } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope' }
-                            $enrichmentType = if ($InstallerType) { $InstallerType } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerType' }
-                            $enrichmentLocale = if ($Locale) { $Locale } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerLocale' }
+                            $resolvedJobScope = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope'
+                            $enrichmentScope = if ($resolvedJobScope -in @('user', 'machine')) { $resolvedJobScope } else { $Scope }
+                            $resolvedJobType = [string](Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerType')
+                            $enrichmentType = if (-not [string]::IsNullOrWhiteSpace($resolvedJobType)) { $resolvedJobType } else { $InstallerType }
+                            $resolvedJobLocale = [string](Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerLocale')
+                            $enrichmentLocale = if (-not [string]::IsNullOrWhiteSpace($resolvedJobLocale)) { $resolvedJobLocale } else { $Locale }
                             $expectedArchNorm = if (Get-Command -Name 'Resolve-WingetNormalizedArchitecture' -ErrorAction SilentlyContinue) {
                                 Resolve-WingetNormalizedArchitecture -Architecture $job.WingetArchitecture
                             } else {
@@ -349,12 +358,18 @@ function New-PowerPackerPackage {
                             }
 
                             $matchingInstallers = @($downloadedManifest.Installers | Where-Object {
+                                $instLocale = [string]$_.InstallerLocale
+                                $localeMatches = [string]::IsNullOrWhiteSpace([string]$enrichmentLocale) -or
+                                    [string]::IsNullOrWhiteSpace($instLocale) -or
+                                    ($instLocale -ieq [string]$enrichmentLocale) -or
+                                    ($instLocale -like "$enrichmentLocale-*")
+
                                 (-not [string]::IsNullOrWhiteSpace($expectedShaLower)) -and
                                 ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower -and
                                 ([string]::IsNullOrWhiteSpace($expectedUrl) -or [string]::Equals([string]$_.InstallerUrl, $expectedUrl, [System.StringComparison]::Ordinal)) -and
                                 ([string]::IsNullOrWhiteSpace($expectedArchNorm) -or ([string]$_.Architecture -ieq $expectedArchNorm)) -and
                                 ([string]::IsNullOrWhiteSpace([string]$enrichmentType) -or ([string]$_.InstallerType -ieq [string]$enrichmentType)) -and
-                                ([string]::IsNullOrWhiteSpace([string]$enrichmentLocale) -or [string]::IsNullOrWhiteSpace([string]$_.InstallerLocale) -or ([string]$_.InstallerLocale -ieq [string]$enrichmentLocale)) -and
+                                $localeMatches -and
                                 (
                                     $enrichmentScope -notin @('user', 'machine') -or
                                     ([string]$_.Scope -ieq $enrichmentScope) -or
@@ -370,6 +385,9 @@ function New-PowerPackerPackage {
                             }
                             if ($matchingInstallers.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace([string]$enrichmentLocale)) {
                                 $explicitLocaleMatches = @($matchingInstallers | Where-Object { [string]$_.InstallerLocale -ieq [string]$enrichmentLocale })
+                                if ($explicitLocaleMatches.Count -eq 0) {
+                                    $explicitLocaleMatches = @($matchingInstallers | Where-Object { [string]$_.InstallerLocale -like "$enrichmentLocale-*" })
+                                }
                                 if ($explicitLocaleMatches.Count -gt 0) {
                                     $matchingInstallers = $explicitLocaleMatches
                                 }
@@ -392,16 +410,60 @@ function New-PowerPackerPackage {
                                 $enriched = Select-WingetManifestInstaller -Manifest $matchedManifest -RequestedId $definition.winget_id
                                 if ($null -ne $enriched -and
                                     ([string]$enriched.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower) {
-                                    $jobMetadata = $enriched
-                                    $job.Metadata = $enriched
+                                    # Preserve verified winget-show identity/payload fields; merge only missing/structured fields.
+                                    $mergedMetadata = [ordered]@{}
+                                    foreach ($prop in $jobMetadata.PSObject.Properties) {
+                                        $mergedMetadata[$prop.Name] = $prop.Value
+                                    }
+                                    $mergedMetadata['MetadataSource'] = 'winget-manifest'
+
+                                    foreach ($fillIfMissing in @('PackageName', 'Publisher', 'Moniker', 'ReleaseDate', 'InstallerLocale', 'Scope')) {
+                                        $existingVal = if ($mergedMetadata.Contains($fillIfMissing)) { $mergedMetadata[$fillIfMissing] } else { $null }
+                                        $candidateVal = Get-MetadataOptionalProperty -Object $enriched -PropertyName $fillIfMissing
+                                        if (([string]::IsNullOrWhiteSpace([string]$existingVal)) -and (-not [string]::IsNullOrWhiteSpace([string]$candidateVal))) {
+                                            $mergedMetadata[$fillIfMissing] = $candidateVal
+                                        }
+                                    }
+
+                                    foreach ($structuredProp in @(
+                                            'InstallerSwitches',
+                                            'SilentSwitch',
+                                            'SilentSwitchPlausible',
+                                            'SilentSwitchWarnings',
+                                            'CustomSwitch',
+                                            'InstallerSuccessCodes',
+                                            'ExpectedReturnCodes',
+                                            'ProductCode',
+                                            'UpgradeCode',
+                                            'ArpDisplayName',
+                                            'ArpDisplayVersion',
+                                            'AppsAndFeaturesEntries',
+                                            'PackageFamilyName',
+                                            'NestedInstallerType',
+                                            'NestedInstallerRelativePath',
+                                            'NestedInstallerFiles',
+                                            'PackageDependencies',
+                                            'UpgradeBehavior',
+                                            'ElevationRequirement',
+                                            'RawInstallerYaml',
+                                            'RawLocaleYaml'
+                                        )) {
+                                        $mergedMetadata[$structuredProp] = Get-MetadataOptionalProperty -Object $enriched -PropertyName $structuredProp
+                                    }
+
+                                    $jobMetadata = [pscustomobject]$mergedMetadata
+                                    $job.Metadata = $jobMetadata
                                 }
                             }
                             elseif ($matchingInstallers.Count -gt 1) {
                                 Write-Verbose "Skipping fallback manifest enrichment for '$($definition.winget_id)' ($archSupportLabel): $($matchingInstallers.Count) ambiguous installer entries match."
                             }
                         }
-                        else {
+                        elseif (-not $idMatches) {
                             Write-Verbose "Skipping fallback manifest enrichment: downloaded manifest PackageIdentifier '$manifestPkgId' does not match '$expectedEnrichmentId'."
+                        }
+                        else {
+                            Write-Verbose "Skipping fallback manifest enrichment: downloaded manifest PackageVersion '$manifestVersion' does not match '$expectedVersion'."
                         }
                     }
                     catch {
