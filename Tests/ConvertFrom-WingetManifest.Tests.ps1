@@ -397,4 +397,114 @@ Installers:
             $parsedFlow.Installers[0].PackageDependencies[0].MinimumVersion | Should -Be '8.0'
         }
     }
+
+    It "Should not treat apostrophes, quotes, or braces in plain YAML text as quote or flow openers" {
+        $plainTextYaml = @"
+PackageIdentifier: Contoso.BobsTools
+PackageName: Bob's Tools {x64}
+PackageVersion: 2.0
+Publisher: Contoso '98 "Pro" {x64} # trailing comment
+Description: Uses {unmatched brace in plain text
+  {continued brace and '98 on wrapped line
+Notes: "multiline quoted
+  PackageVersion: 2.0
+  end of note"
+SingleNotes: 'Bob''s multiline
+  PackageVersion: 2.0
+  end of single note'
+InstallerType: exe
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://downloads.contoso.test/bobs-2.0.exe
+  InstallerSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  AppsAndFeaturesEntries:
+  - { DisplayName: Bob's Tools '98, DisplayVersion: 2.0 }
+  - { DisplayName: Bob's Helper, DisplayVersion: 3.0 }
+"@
+
+        foreach ($forceBuiltIn in @($false, $true)) {
+            $parsed = ConvertFrom-WingetManifest -InstallerYaml $plainTextYaml -ForceBuiltInYamlParser:$forceBuiltIn
+            $parsed.PackageName | Should -Be "Bob's Tools {x64}"
+            $parsed.PackageVersion | Should -Be '2.0'
+            $parsed.Publisher | Should -Be 'Contoso ''98 "Pro" {x64}'
+            $parsed.Installers[0].ArpDisplayName | Should -Be "Bob's Tools '98"
+            $parsed.Installers[0].ArpDisplayVersion | Should -Be '2.0'
+
+            $rawMap = ConvertFrom-SimpleYaml -Yaml $plainTextYaml -ForceBuiltIn:$forceBuiltIn
+            $rawMap['PackageVersion'] | Should -Be '2.0'
+            $rawMap['PackageVersion'] | Should -BeOfType [string]
+            $rawMap['Description'] | Should -Be "Uses {unmatched brace in plain text {continued brace and '98 on wrapped line"
+            $rawMap['Notes'] | Should -Be 'multiline quoted PackageVersion: 2.0 end of note'
+            $rawMap['SingleNotes'] | Should -Be "Bob's multiline PackageVersion: 2.0 end of single note"
+            $rawMap['Installers'][0]['AppsAndFeaturesEntries'][1]['DisplayVersion'] | Should -Be '3.0'
+            $rawMap['Installers'][0]['AppsAndFeaturesEntries'][1]['DisplayVersion'] | Should -BeOfType [string]
+        }
+
+        $protected = Protect-YamlVersionScalars -Yaml $plainTextYaml
+        $protected | Should -Match '(?m)^PackageVersion: "2\.0"$'
+        $protected | Should -Match '(?m)^\s+- \{ DisplayName: Bob''s Tools ''98, DisplayVersion: "2\.0" \}$'
+        $protected | Should -Match '(?m)^\s+- \{ DisplayName: Bob''s Helper, DisplayVersion: "3\.0" \}$'
+        $protected | Should -Match '(?m)^  PackageVersion: 2\.0$'
+
+        $seqPlainYaml = @"
+Tags:
+- Bob's Tool {x64}
+  wrapped '98 {unmatched
+- { DisplayName: Bob's Other Tool, DisplayVersion: 3.0 }
+PackageVersion: 4.0
+"@
+
+        foreach ($forceBuiltIn in @($false, $true)) {
+            $seqMap = ConvertFrom-SimpleYaml -Yaml $seqPlainYaml -ForceBuiltIn:$forceBuiltIn
+            $seqMap['PackageVersion'] | Should -Be '4.0'
+            $seqMap['PackageVersion'] | Should -BeOfType [string]
+            $seqMap['Tags'][0] | Should -Be "Bob's Tool {x64} wrapped '98 {unmatched"
+            $seqMap['Tags'][1]['DisplayVersion'] | Should -Be '3.0'
+            $seqMap['Tags'][1]['DisplayVersion'] | Should -BeOfType [string]
+        }
+
+        $nestedSeqYaml = @"
+Matrix:
+- - Bob's Tool {x64}
+  - DisplayVersion: 2.0
+PackageVersion: 4.0
+"@
+        $protectedNested = Protect-YamlVersionScalars -Yaml $nestedSeqYaml
+        $protectedNested | Should -Match '(?m)^  - DisplayVersion: "2\.0"$'
+        $protectedNested | Should -Match '(?m)^PackageVersion: "4\.0"$'
+
+        $nextLinePlainYaml = @"
+Description:
+  First line
+  '98 and {unmatched on next-line plain scalar
+PackageVersion: 5.0
+Tags: [
+  "a", "b # keep"
+]
+Installers:
+- { DisplayName: Bob's Tools,
+    Publisher: Contoso, Note: "c # keep", DisplayVersion: 6.0 }
+"@
+
+        foreach ($forceBuiltIn in @($false, $true)) {
+            $nextLineMap = ConvertFrom-SimpleYaml -Yaml $nextLinePlainYaml -ForceBuiltIn:$forceBuiltIn
+            $nextLineMap['Description'] | Should -Be "First line '98 and {unmatched on next-line plain scalar"
+            $nextLineMap['PackageVersion'] | Should -Be '5.0'
+            $nextLineMap['PackageVersion'] | Should -BeOfType [string]
+            $nextLineMap['Tags'] | Should -Be @('a', 'b # keep')
+            $nextLineMap['Installers'][0]['Note'] | Should -Be 'c # keep'
+            $nextLineMap['Installers'][0]['DisplayVersion'] | Should -Be '6.0'
+            $nextLineMap['Installers'][0]['DisplayVersion'] | Should -BeOfType [string]
+        }
+
+        $multilineKeyYaml = @"
+"Multi
+  Key": Bob's
+  {unmatched
+PackageVersion: 7.0
+"@
+        $protectedMultilineKey = Protect-YamlVersionScalars -Yaml $multilineKeyYaml
+        $protectedMultilineKey | Should -Match '(?m)^PackageVersion: "7\.0"$'
+    }
 }

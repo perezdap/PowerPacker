@@ -11,8 +11,20 @@ function Protect-YamlFlowVersionScalars {
         return $Line
     }
 
-    if ($FlowState.BraceDepth -eq 0 -and -not $FlowState.InSingle -and -not $FlowState.InDouble -and -not $Line.Contains('{')) {
-        return $Line
+    $inFlow = $FlowState.Containers.Count -gt 0
+    if (-not $inFlow -and -not $FlowState.InSingle -and -not $FlowState.InDouble) {
+        $FlowState.AtTokenStart = $true
+        $FlowState.JustClosedQuote = $false
+        $FlowState.BlockColonSeen = $false
+        $FlowState.BlockKeyIndent = -1
+        $FlowState.SeqDashIndent = -1
+        $FlowState.StartedPlainScalar = $false
+        $FlowState.StartedPlainItem = $false
+        $FlowState.StartedBarePlain = $false
+    }
+
+    if ($FlowState.InDouble) {
+        $FlowState.Escaped = $false
     }
 
     $sb = [System.Text.StringBuilder]::new($Line.Length + 16)
@@ -26,7 +38,10 @@ function Protect-YamlFlowVersionScalars {
             [void]$sb.Append($ch)
             if ($FlowState.Escaped) { $FlowState.Escaped = $false }
             elseif ($ch -eq '\') { $FlowState.Escaped = $true }
-            elseif ($ch -eq '"') { $FlowState.InDouble = $false }
+            elseif ($ch -eq '"') {
+                $FlowState.InDouble = $false
+                $FlowState.JustClosedQuote = $true
+            }
             $i++
             continue
         }
@@ -40,6 +55,7 @@ function Protect-YamlFlowVersionScalars {
                     continue
                 }
                 $FlowState.InSingle = $false
+                $FlowState.JustClosedQuote = $true
             }
             $i++
             continue
@@ -52,40 +68,20 @@ function Protect-YamlFlowVersionScalars {
             }
         }
 
-        if ($ch -eq '{') {
-            $FlowState.BraceDepth++
-            $FlowState.ExpectFlowKey = $true
+        if ([char]::IsWhiteSpace($ch)) {
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
-        if ($ch -eq '}') {
-            if ($FlowState.BraceDepth -gt 0) { $FlowState.BraceDepth-- }
-            $FlowState.ExpectFlowKey = $false
-            [void]$sb.Append($ch)
-            $i++
-            continue
-        }
+        $inFlow = $FlowState.Containers.Count -gt 0
+        $inFlowMapping = $inFlow -and ($FlowState.Containers[$FlowState.Containers.Count - 1] -eq '{')
 
-        if ($ch -eq ',' -and $FlowState.BraceDepth -gt 0) {
-            $FlowState.ExpectFlowKey = $true
-            [void]$sb.Append($ch)
-            $i++
-            continue
-        }
-
-        if ($FlowState.ExpectFlowKey -and $FlowState.BraceDepth -gt 0) {
-            if ([char]::IsWhiteSpace($ch)) {
-                [void]$sb.Append($ch)
-                $i++
-                continue
-            }
-
+        if ($FlowState.ExpectFlowKey -and $inFlowMapping) {
             $rest = $Line.Substring($i)
             $flowMatch = [regex]::Match(
                 $rest,
-                "^(?i)((?:`"(?:$keyGroup)`"|'(?:$keyGroup)'|(?:$keyGroup))\s*:\s+)([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}|#|$))"
+                "^(?i)((?:(?:`"(?:$keyGroup)`"|'(?:$keyGroup)')\s*:\s*|(?:$keyGroup)\s*:\s+))([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}|$)|\s+#)"
             )
             if ($flowMatch.Success) {
                 [void]$sb.Append($flowMatch.Groups[1].Value)
@@ -94,26 +90,146 @@ function Protect-YamlFlowVersionScalars {
                 [void]$sb.Append('"')
                 $i += $flowMatch.Length
                 $FlowState.ExpectFlowKey = $false
+                $FlowState.AtTokenStart = $false
+                $FlowState.JustClosedQuote = $false
                 continue
             }
 
             $FlowState.ExpectFlowKey = $false
         }
 
-        if ($ch -eq '"') {
+        if ($ch -eq '{' -and $FlowState.AtTokenStart) {
+            $FlowState.Containers.Add([char]'{')
+            $FlowState.ExpectFlowKey = $true
+            $FlowState.AtTokenStart = $true
+            $FlowState.JustClosedQuote = $false
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq '[' -and $FlowState.AtTokenStart) {
+            $FlowState.Containers.Add([char]'[')
+            $FlowState.ExpectFlowKey = $false
+            $FlowState.AtTokenStart = $true
+            $FlowState.JustClosedQuote = $false
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq '}' -and $inFlow) {
+            if ($FlowState.Containers[$FlowState.Containers.Count - 1] -eq '{') {
+                $FlowState.Containers.RemoveAt($FlowState.Containers.Count - 1)
+            }
+            $FlowState.ExpectFlowKey = $false
+            $FlowState.AtTokenStart = $false
+            $FlowState.JustClosedQuote = $false
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq ']' -and $inFlow) {
+            if ($FlowState.Containers[$FlowState.Containers.Count - 1] -eq '[') {
+                $FlowState.Containers.RemoveAt($FlowState.Containers.Count - 1)
+            }
+            $FlowState.ExpectFlowKey = $false
+            $FlowState.AtTokenStart = $false
+            $FlowState.JustClosedQuote = $false
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq ',' -and $inFlow) {
+            $FlowState.ExpectFlowKey = $inFlowMapping
+            $FlowState.AtTokenStart = $true
+            $FlowState.JustClosedQuote = $false
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq '"' -and $FlowState.AtTokenStart) {
+            if (-not $inFlow -and -not $FlowState.BlockColonSeen -and $FlowState.BlockKeyIndent -lt 0) {
+                $FlowState.BlockKeyIndent = $i
+            }
             $FlowState.InDouble = $true
+            $FlowState.AtTokenStart = $false
+            $FlowState.JustClosedQuote = $false
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
-        if ($ch -eq "'") {
+        if ($ch -eq "'" -and $FlowState.AtTokenStart) {
+            if (-not $inFlow -and -not $FlowState.BlockColonSeen -and $FlowState.BlockKeyIndent -lt 0) {
+                $FlowState.BlockKeyIndent = $i
+            }
             $FlowState.InSingle = $true
+            $FlowState.AtTokenStart = $false
+            $FlowState.JustClosedQuote = $false
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
+        if (-not $inFlow -and -not $FlowState.BlockColonSeen -and $FlowState.AtTokenStart -and $ch -eq '-') {
+            $isIndicator = ($i + 1 -eq $Line.Length) -or [char]::IsWhiteSpace($Line[$i + 1])
+            if ($isIndicator) {
+                $FlowState.SeqDashIndent = $i
+                $FlowState.JustClosedQuote = $false
+                [void]$sb.Append($ch)
+                $i++
+                continue
+            }
+        }
+
+        if ($ch -eq ':') {
+            $nextIsBoundary = ($i + 1 -eq $Line.Length) -or [char]::IsWhiteSpace($Line[$i + 1])
+            if ($inFlow) {
+                $flowColon = $FlowState.JustClosedQuote -or $nextIsBoundary -or ($Line[$i + 1] -in @(',', '}', ']'))
+                if ($flowColon) {
+                    $FlowState.AtTokenStart = $true
+                    $FlowState.JustClosedQuote = $false
+                    [void]$sb.Append($ch)
+                    $i++
+                    continue
+                }
+            }
+            elseif (-not $FlowState.BlockColonSeen) {
+                $blockColon = $FlowState.JustClosedQuote -or $nextIsBoundary
+                if ($blockColon) {
+                    $FlowState.BlockColonSeen = $true
+                    $FlowState.AtTokenStart = $true
+                    $FlowState.JustClosedQuote = $false
+                    [void]$sb.Append($ch)
+                    $i++
+                    continue
+                }
+            }
+        }
+
+        if (-not $inFlow -and $FlowState.AtTokenStart) {
+            if ($FlowState.BlockColonSeen) {
+                $FlowState.StartedPlainScalar = $true
+            }
+            else {
+                if ($FlowState.BlockKeyIndent -lt 0) {
+                    $FlowState.BlockKeyIndent = $i
+                }
+                if ($FlowState.SeqDashIndent -ge 0) {
+                    $FlowState.StartedPlainItem = $true
+                }
+                else {
+                    $FlowState.StartedBarePlain = $true
+                }
+            }
+        }
+
+        $FlowState.AtTokenStart = $false
+        $FlowState.JustClosedQuote = $false
         [void]$sb.Append($ch)
         $i++
     }
@@ -130,48 +246,73 @@ function Protect-YamlVersionScalars {
 
     $lines = @($Yaml -split '\r?\n')
     $out = [System.Collections.Generic.List[string]]::new($lines.Count)
-    $inBlockScalar = $false
-    $blockParentIndent = -1
+    $skipParentIndent = -1
+    $pendingValueParentIndent = -1
     $flowState = [pscustomobject]@{
-        BraceDepth    = 0
-        ExpectFlowKey = $false
-        InSingle      = $false
-        InDouble      = $false
-        Escaped       = $false
+        Containers         = [System.Collections.Generic.List[char]]::new()
+        ExpectFlowKey      = $false
+        AtTokenStart       = $true
+        JustClosedQuote    = $false
+        BlockColonSeen     = $false
+        BlockKeyIndent     = -1
+        SeqDashIndent      = -1
+        StartedPlainScalar = $false
+        StartedPlainItem   = $false
+        StartedBarePlain   = $false
+        InSingle           = $false
+        InDouble           = $false
+        Escaped            = $false
     }
 
     foreach ($line in $lines) {
-        if ($inBlockScalar) {
+        if ($skipParentIndent -ge 0) {
             if ([string]::IsNullOrWhiteSpace($line)) {
                 $out.Add($line)
                 continue
             }
             $indent = 0
             while ($indent -lt $line.Length -and $line[$indent] -eq ' ') { $indent++ }
-            if ($indent -gt $blockParentIndent) {
+            if ($indent -gt $skipParentIndent) {
                 $out.Add($line)
                 continue
             }
-            $inBlockScalar = $false
-            $blockParentIndent = -1
+            $skipParentIndent = -1
         }
 
-        if ($flowState.BraceDepth -gt 0 -or $flowState.InSingle -or $flowState.InDouble) {
+        if ($flowState.Containers.Count -gt 0 -or $flowState.InSingle -or $flowState.InDouble) {
             $out.Add((Protect-YamlFlowVersionScalars -Line $line -VersionKeys $versionKeys -FlowState $flowState))
+            if ($flowState.Containers.Count -eq 0 -and -not $flowState.InSingle -and -not $flowState.InDouble) {
+                if ($flowState.BlockColonSeen -and $flowState.StartedPlainScalar -and $flowState.BlockKeyIndent -ge 0) {
+                    $skipParentIndent = $flowState.BlockKeyIndent
+                }
+                elseif ($flowState.BlockColonSeen -and -not $flowState.StartedPlainScalar -and $flowState.AtTokenStart -and $flowState.BlockKeyIndent -ge 0) {
+                    $pendingValueParentIndent = $flowState.BlockKeyIndent
+                }
+            }
             continue
         }
 
         $trimmed = $line.TrimStart()
-        if ($trimmed.StartsWith('#')) {
+        if ([string]::IsNullOrEmpty($trimmed) -or $trimmed.StartsWith('#')) {
             $out.Add($line)
             continue
         }
 
         $lineIndent = $line.Length - $trimmed.Length
+        $parentForNextLineValue = -1
+        if ($pendingValueParentIndent -ge 0) {
+            if ($lineIndent -gt $pendingValueParentIndent) {
+                $parentForNextLineValue = $pendingValueParentIndent
+            }
+            $pendingValueParentIndent = -1
+        }
+
         $withoutComment = (Remove-YamlInlineComment -Text $trimmed).TrimEnd()
         if ($withoutComment -match ':\s+[|>](?:[1-9][+-]?|[+-]?[1-9]?)$') {
-            $inBlockScalar = $true
-            $blockParentIndent = $lineIndent
+            $skipParentIndent = $lineIndent
+            if ($trimmed -match '^((?:-\s+)+)') {
+                $skipParentIndent = $lineIndent + $Matches[1].Length
+            }
             $out.Add($line)
             continue
         }
@@ -183,6 +324,23 @@ function Protect-YamlVersionScalars {
         }
 
         $out.Add((Protect-YamlFlowVersionScalars -Line $line -VersionKeys $versionKeys -FlowState $flowState))
+        if ($flowState.Containers.Count -eq 0 -and -not $flowState.InSingle -and -not $flowState.InDouble) {
+            if ($flowState.BlockColonSeen -and $flowState.StartedPlainScalar -and $flowState.BlockKeyIndent -ge 0) {
+                $skipParentIndent = $flowState.BlockKeyIndent
+            }
+            elseif ($flowState.BlockColonSeen -and -not $flowState.StartedPlainScalar -and $flowState.AtTokenStart -and $flowState.BlockKeyIndent -ge 0) {
+                $pendingValueParentIndent = $flowState.BlockKeyIndent
+            }
+            elseif (-not $flowState.BlockColonSeen -and $flowState.StartedPlainItem -and $flowState.SeqDashIndent -ge 0) {
+                $skipParentIndent = $flowState.SeqDashIndent
+            }
+            elseif (-not $flowState.BlockColonSeen -and -not $flowState.StartedPlainItem -and $flowState.AtTokenStart -and $flowState.SeqDashIndent -ge 0) {
+                $pendingValueParentIndent = $flowState.SeqDashIndent
+            }
+            elseif ($parentForNextLineValue -ge 0 -and $flowState.StartedBarePlain -and $withoutComment -ne '---' -and $withoutComment -ne '...') {
+                $skipParentIndent = $parentForNextLineValue
+            }
+        }
     }
 
     return ($out -join "`n")
@@ -278,7 +436,9 @@ function Remove-YamlInlineComment {
     param(
         [Parameter(Mandatory = $true)]
         [AllowEmptyString()]
-        [string]$Text
+        [string]$Text,
+
+        [int]$InitialFlowDepth = 0
     )
 
     if ([string]::IsNullOrEmpty($Text)) {
@@ -288,6 +448,10 @@ function Remove-YamlInlineComment {
     $inSingle = $false
     $inDouble = $false
     $escaped = $false
+    $flowDepth = $InitialFlowDepth
+    $atTokenStart = $true
+    $justClosedQuote = $false
+    $blockColonSeen = $false
 
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $ch = $Text[$i]
@@ -302,6 +466,7 @@ function Remove-YamlInlineComment {
             }
             if ($ch -eq '"') {
                 $inDouble = $false
+                $justClosedQuote = $true
             }
             continue
         }
@@ -313,21 +478,75 @@ function Remove-YamlInlineComment {
                     continue
                 }
                 $inSingle = $false
+                $justClosedQuote = $true
             }
             continue
         }
 
-        if ($ch -eq "'") {
-            $inSingle = $true
-            continue
-        }
-        if ($ch -eq '"') {
-            $inDouble = $true
-            continue
-        }
         if ($ch -eq '#' -and ($i -eq 0 -or [char]::IsWhiteSpace($Text[$i - 1]))) {
             return $Text.Substring(0, $i).TrimEnd()
         }
+
+        if ([char]::IsWhiteSpace($ch)) {
+            continue
+        }
+
+        if ($ch -eq "'" -and $atTokenStart) {
+            $inSingle = $true
+            $atTokenStart = $false
+            $justClosedQuote = $false
+            continue
+        }
+        if ($ch -eq '"' -and $atTokenStart) {
+            $inDouble = $true
+            $atTokenStart = $false
+            $justClosedQuote = $false
+            continue
+        }
+        if ($ch -in @('[', '{') -and $atTokenStart) {
+            $flowDepth++
+            $atTokenStart = $true
+            $justClosedQuote = $false
+            continue
+        }
+        if ($ch -in @(']', '}') -and $flowDepth -gt 0) {
+            $flowDepth--
+            $atTokenStart = $false
+            $justClosedQuote = $false
+            continue
+        }
+        if ($ch -eq ',' -and $flowDepth -gt 0) {
+            $atTokenStart = $true
+            $justClosedQuote = $false
+            continue
+        }
+        if ($flowDepth -eq 0 -and -not $blockColonSeen -and $atTokenStart -and $ch -eq '-') {
+            if (($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1])) {
+                $justClosedQuote = $false
+                continue
+            }
+        }
+        if ($ch -eq ':') {
+            $nextIsBoundary = ($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1])
+            if ($flowDepth -gt 0) {
+                if ($justClosedQuote -or $nextIsBoundary -or ($Text[$i + 1] -in @(',', '}', ']'))) {
+                    $atTokenStart = $true
+                    $justClosedQuote = $false
+                    continue
+                }
+            }
+            elseif (-not $blockColonSeen) {
+                if ($justClosedQuote -or $nextIsBoundary) {
+                    $blockColonSeen = $true
+                    $atTokenStart = $true
+                    $justClosedQuote = $false
+                    continue
+                }
+            }
+        }
+
+        $atTokenStart = $false
+        $justClosedQuote = $false
     }
 
     return $Text.TrimEnd()
@@ -361,29 +580,34 @@ function Split-YamlKeyValue {
     $inDouble = $false
     $escaped = $false
     $depth = 0
+    $atTokenStart = $true
+    $justClosedQuote = $false
 
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $ch = $Text[$i]
         if ($inDouble) {
             if ($escaped) { $escaped = $false; continue }
             if ($ch -eq '\') { $escaped = $true; continue }
-            if ($ch -eq '"') { $inDouble = $false }
+            if ($ch -eq '"') { $inDouble = $false; $justClosedQuote = $true }
             continue
         }
         if ($inSingle) {
             if ($ch -eq "'") {
                 if ($i + 1 -lt $Text.Length -and $Text[$i + 1] -eq "'") { $i++; continue }
                 $inSingle = $false
+                $justClosedQuote = $true
             }
             continue
         }
-        if ($ch -eq "'") { $inSingle = $true; continue }
-        if ($ch -eq '"') { $inDouble = $true; continue }
-        if ($ch -in @('[', '{')) { $depth++; continue }
-        if ($ch -in @(']', '}')) { if ($depth -gt 0) { $depth-- }; continue }
+        if ([char]::IsWhiteSpace($ch)) { continue }
+        if ($ch -eq "'" -and $atTokenStart) { $inSingle = $true; $atTokenStart = $false; $justClosedQuote = $false; continue }
+        if ($ch -eq '"' -and $atTokenStart) { $inDouble = $true; $atTokenStart = $false; $justClosedQuote = $false; continue }
+        if ($ch -in @('[', '{') -and $atTokenStart) { $depth++; $atTokenStart = $true; $justClosedQuote = $false; continue }
+        if ($ch -in @(']', '}') -and $depth -gt 0) { $depth--; $atTokenStart = $false; $justClosedQuote = $false; continue }
+        if ($ch -eq ',' -and $depth -gt 0) { $atTokenStart = $true; $justClosedQuote = $false; continue }
 
         if ($ch -eq ':' -and $depth -eq 0) {
-            $isBoundary = ($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1])
+            $isBoundary = $justClosedQuote -or ($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1])
             if ($isBoundary) {
                 $rawKey = $Text.Substring(0, $i).Trim()
                 $rawVal = if ($i + 1 -lt $Text.Length) { $Text.Substring($i + 1).Trim() } else { '' }
@@ -394,6 +618,9 @@ function Split-YamlKeyValue {
                 }
             }
         }
+
+        $atTokenStart = $false
+        $justClosedQuote = $false
     }
 
     return [pscustomobject]@{
@@ -412,6 +639,8 @@ function Split-YamlFlowElements {
     $inDouble = $false
     $escaped = $false
     $depth = 0
+    $atTokenStart = $true
+    $justClosedQuote = $false
 
     for ($i = 0; $i -lt $Inner.Length; $i++) {
         $ch = $Inner[$i]
@@ -419,7 +648,7 @@ function Split-YamlFlowElements {
             [void]$current.Append($ch)
             if ($escaped) { $escaped = $false; continue }
             if ($ch -eq '\') { $escaped = $true; continue }
-            if ($ch -eq '"') { $inDouble = $false }
+            if ($ch -eq '"') { $inDouble = $false; $justClosedQuote = $true }
             continue
         }
         if ($inSingle) {
@@ -431,20 +660,41 @@ function Split-YamlFlowElements {
                     continue
                 }
                 $inSingle = $false
+                $justClosedQuote = $true
             }
             continue
         }
-        if ($ch -eq "'") { $inSingle = $true; [void]$current.Append($ch); continue }
-        if ($ch -eq '"') { $inDouble = $true; [void]$current.Append($ch); continue }
-        if ($ch -in @('[', '{')) { $depth++; [void]$current.Append($ch); continue }
-        if ($ch -in @(']', '}')) { $depth--; [void]$current.Append($ch); continue }
+        if ([char]::IsWhiteSpace($ch)) { [void]$current.Append($ch); continue }
+        if ($ch -eq "'" -and $atTokenStart) { $inSingle = $true; $atTokenStart = $false; $justClosedQuote = $false; [void]$current.Append($ch); continue }
+        if ($ch -eq '"' -and $atTokenStart) { $inDouble = $true; $atTokenStart = $false; $justClosedQuote = $false; [void]$current.Append($ch); continue }
+        if ($ch -in @('[', '{') -and $atTokenStart) { $depth++; $atTokenStart = $true; $justClosedQuote = $false; [void]$current.Append($ch); continue }
+        if ($ch -in @(']', '}') -and $depth -gt 0) { $depth--; $atTokenStart = $false; $justClosedQuote = $false; [void]$current.Append($ch); continue }
 
-        if ($ch -eq ',' -and $depth -eq 0) {
-            $items.Add($current.ToString().Trim())
-            $null = $current.Clear()
+        if ($ch -eq ',') {
+            if ($depth -eq 0) {
+                $items.Add($current.ToString().Trim())
+                $null = $current.Clear()
+            }
+            else {
+                [void]$current.Append($ch)
+            }
+            $atTokenStart = $true
+            $justClosedQuote = $false
             continue
         }
 
+        if ($ch -eq ':') {
+            $nextIsBoundary = ($i + 1 -eq $Inner.Length) -or [char]::IsWhiteSpace($Inner[$i + 1]) -or ($Inner[$i + 1] -in @(',', '}', ']'))
+            if ($justClosedQuote -or $nextIsBoundary) {
+                $atTokenStart = $true
+                $justClosedQuote = $false
+                [void]$current.Append($ch)
+                continue
+            }
+        }
+
+        $atTokenStart = $false
+        $justClosedQuote = $false
         [void]$current.Append($ch)
     }
 
@@ -621,26 +871,42 @@ function Get-YamlFlowNetDepth {
     $inDouble = $false
     $escaped = $false
     $depth = 0
+    $atTokenStart = $true
+    $justClosedQuote = $false
 
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $ch = $Text[$i]
         if ($inDouble) {
             if ($escaped) { $escaped = $false; continue }
             if ($ch -eq '\') { $escaped = $true; continue }
-            if ($ch -eq '"') { $inDouble = $false }
+            if ($ch -eq '"') { $inDouble = $false; $justClosedQuote = $true }
             continue
         }
         if ($inSingle) {
             if ($ch -eq "'") {
                 if ($i + 1 -lt $Text.Length -and $Text[$i + 1] -eq "'") { $i++; continue }
                 $inSingle = $false
+                $justClosedQuote = $true
             }
             continue
         }
-        if ($ch -eq "'") { $inSingle = $true; continue }
-        if ($ch -eq '"') { $inDouble = $true; continue }
-        if ($ch -in @('[', '{')) { $depth++; continue }
-        if ($ch -in @(']', '}')) { $depth--; continue }
+        if ([char]::IsWhiteSpace($ch)) { continue }
+        if ($ch -eq "'" -and $atTokenStart) { $inSingle = $true; $atTokenStart = $false; $justClosedQuote = $false; continue }
+        if ($ch -eq '"' -and $atTokenStart) { $inDouble = $true; $atTokenStart = $false; $justClosedQuote = $false; continue }
+        if ($ch -in @('[', '{') -and $atTokenStart) { $depth++; $atTokenStart = $true; $justClosedQuote = $false; continue }
+        if ($ch -in @(']', '}') -and $depth -gt 0) { $depth--; $atTokenStart = $false; $justClosedQuote = $false; continue }
+        if ($ch -eq ',' -and $depth -gt 0) { $atTokenStart = $true; $justClosedQuote = $false; continue }
+        if ($ch -eq ':') {
+            $nextIsBoundary = ($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1]) -or ($depth -gt 0 -and $Text[$i + 1] -in @(',', '}', ']'))
+            if ($justClosedQuote -or $nextIsBoundary) {
+                $atTokenStart = $true
+                $justClosedQuote = $false
+                continue
+            }
+        }
+
+        $atTokenStart = $false
+        $justClosedQuote = $false
     }
 
     return $depth
@@ -660,7 +926,7 @@ function Read-YamlContinuedScalar {
         $depth = Get-YamlFlowNetDepth -Text $combined
         while ($depth -gt 0 -and $State.Pos -lt $State.Entries.Count) {
             $next = $State.Entries[$State.Pos]
-            $part = (Remove-YamlInlineComment -Text $next.Content).Trim()
+            $part = (Remove-YamlInlineComment -Text $next.Content -InitialFlowDepth $depth).Trim()
             $combined = "$combined $part"
             $State.Pos++
             $depth = Get-YamlFlowNetDepth -Text $combined
