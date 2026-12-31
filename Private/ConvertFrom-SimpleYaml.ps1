@@ -491,13 +491,13 @@ function Read-YamlContinuedScalar {
     }
 
     # Plain scalar: fold continuation lines indented deeper than the parent key,
-    # but never swallow sequence entries or mapping key-value lines.
+    # but never swallow mapping key-value lines (': ' is invalid in YAML plain scalars).
     while ($State.Pos -lt $State.Entries.Count) {
         $next = $State.Entries[$State.Pos]
         if ($next.Indent -le $ParentIndent) {
             break
         }
-        if ((Test-YamlSequenceLine -Content $next.Content) -or (Split-YamlKeyValue -Text $next.Content).IsKeyValue) {
+        if ((Split-YamlKeyValue -Text $next.Content).IsKeyValue) {
             break
         }
         $part = (Remove-YamlInlineComment -Text $next.Content).Trim()

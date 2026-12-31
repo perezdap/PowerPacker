@@ -675,4 +675,170 @@ Installers:
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
+
+    It "Should skip ambiguous or mismatched-ID fallback enrichment, enforce case-sensitive URL matching, and allow renamed IDs from Resolve-WingetPackageId" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $templateRoot = Join-Path $root 'template'
+        $artifactRoot = Join-Path $root 'artifacts'
+        $definitionPath = Join-Path $root 'contoso-old.md'
+        $scriptPath = Join-Path $root 'generated-script.ps1'
+        $zipPath = Join-Path $root 'PSAppDeployToolkit_Template_v4.zip'
+
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $templateRoot 'Files'), (Join-Path $templateRoot 'SupportFiles') | Out-Null
+            Set-Content -LiteralPath (Join-Path $templateRoot 'Invoke-AppDeployToolkit.ps1') -Value "Write-Host 'template'"
+            Compress-Archive -Path (Join-Path $templateRoot '*') -DestinationPath $zipPath -Force
+
+            Set-Content -LiteralPath $definitionPath -Value @"
+---
+winget_id: OldVendor.OldApp
+name: Renamed App
+architecture: x64
+---
+
+# Install
+Install silently.
+"@
+            Set-Content -LiteralPath $scriptPath -Value "Write-Host 'generated'"
+
+            $script:fallbackCase = 'ambiguous-scope'
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-show'
+                    RawOutput             = 'mock winget show output'
+                    PackageName           = 'Renamed App'
+                    WingetId              = 'OldVendor.OldApp'
+                    RequestedId           = 'OldVendor.OldApp'
+                    ResolvedId            = 'OldVendor.OldApp'
+                    Version               = '1.0.0'
+                    Publisher             = 'OldVendor'
+                    InstallerType         = 'inno'
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = 'https://contoso.test/Setup-X64.exe'
+                    InstallerSha256       = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+                    Scope                 = $null
+                }
+            }
+
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'App_1.0.0_x64.exe'
+                $manifestOut = Join-Path $Directory 'App.yaml'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+
+                if ($script:fallbackCase -eq 'ambiguous-scope') {
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: OldVendor.OldApp
+PackageVersion: 1.0.0
+PackageName: Renamed App
+Publisher: OldVendor
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: user
+  InstallerUrl: https://contoso.test/Setup-X64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /USERONLY
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/Setup-X64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /ALLUSERS
+"@
+                }
+                elseif ($script:fallbackCase -eq 'url-case-mismatch') {
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: OldVendor.OldApp
+PackageVersion: 1.0.0
+PackageName: Renamed App
+Publisher: OldVendor
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/setup-x64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /WRONGCASEURL
+"@
+                }
+                elseif ($script:fallbackCase -eq 'wrong-package-id') {
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: Unrelated.OtherApp
+PackageVersion: 1.0.0
+PackageName: Other App
+Publisher: Unrelated
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/Setup-X64.exe
+  InstallerSha256: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  InstallerSwitches:
+    Silent: /OTHERAPP
+"@
+                }
+
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @($manifestOut)
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            # F1 ambiguous scope: must skip enrichment and preserve winget-show metadata
+            $resAmb = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+            $metaAmb = Get-Content -LiteralPath $resAmb.MetadataPath -Raw | ConvertFrom-Json
+            $metaAmb.InstallerMetadataByArchitecture.X64.MetadataSource | Should -Be 'winget-show'
+            $metaAmb.InstallerMetadataByArchitecture.X64.PSObject.Properties['SilentSwitch'] | Should -BeNullOrEmpty
+
+            # F1 URL path case mismatch: must skip enrichment
+            $script:fallbackCase = 'url-case-mismatch'
+            $resCase = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+            $metaCase = Get-Content -LiteralPath $resCase.MetadataPath -Raw | ConvertFrom-Json
+            $metaCase.InstallerMetadataByArchitecture.X64.MetadataSource | Should -Be 'winget-show'
+            $metaCase.InstallerMetadataByArchitecture.X64.PSObject.Properties['SilentSwitch'] | Should -BeNullOrEmpty
+
+            # F12 unrelated PackageIdentifier in downloaded manifest: must skip enrichment and keep OldVendor.OldApp
+            $script:fallbackCase = 'wrong-package-id'
+            $resId = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+            $metaId = Get-Content -LiteralPath $resId.MetadataPath -Raw | ConvertFrom-Json
+            $metaId.Installer.WingetId | Should -Be 'OldVendor.OldApp'
+            $metaId.InstallerMetadataByArchitecture.X64.MetadataSource | Should -Be 'winget-show'
+            $metaId.InstallerMetadataByArchitecture.X64.PSObject.Properties['SilentSwitch'] | Should -BeNullOrEmpty
+
+            # F13 renamed package ID legitimately resolved by Resolve-WingetPackageId must succeed
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-manifest'
+                    ManifestSource        = 'github-winget-pkgs'
+                    IdResolvedByWinget    = $true
+                    RawOutput             = ''
+                    RawInstallerYaml      = 'PackageIdentifier: NewVendor.NewApp'
+                    PackageName           = 'Renamed App'
+                    WingetId              = 'NewVendor.NewApp'
+                    RequestedId           = 'OldVendor.OldApp'
+                    ResolvedId            = 'NewVendor.NewApp'
+                    Version               = '2.0.0'
+                    Publisher             = 'NewVendor'
+                    InstallerType         = 'msi'
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = 'https://newvendor.test/app-2.0.0.msi'
+                    InstallerSha256       = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+                    Scope                 = 'machine'
+                }
+            }
+            $resRenamed = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+            $metaRenamed = Get-Content -LiteralPath $resRenamed.MetadataPath -Raw | ConvertFrom-Json
+            $metaRenamed.Installer.WingetId | Should -Be 'NewVendor.NewApp'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }

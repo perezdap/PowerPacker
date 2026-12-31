@@ -103,7 +103,9 @@ function Get-WingetManifest {
                 $resolvedId = Resolve-WingetPackageId -Id $Id -Name $Name -Source $Source
                 if ($resolvedId -and ($resolvedId -cne $Id)) {
                     $parsedResolved = Read-WingetManifestFromGitHub -Id $resolvedId -Version $Version
-                    return (& $assertManifestIdMatches $parsedResolved $resolvedId)
+                    $validatedResolved = & $assertManifestIdMatches $parsedResolved $resolvedId
+                    $validatedResolved | Add-Member -NotePropertyName 'IdResolvedByWinget' -NotePropertyValue $true -Force
+                    return $validatedResolved
                 }
             }
             catch {

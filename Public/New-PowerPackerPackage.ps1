@@ -262,7 +262,9 @@ function New-PowerPackerPackage {
                 }
 
                 $resolvedDownloadId = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'ResolvedId'
+                $idResolvedByWinget = [bool](Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'IdResolvedByWinget')
                 if ($jobMetadataSource -eq 'winget-manifest' -and
+                    -not $idResolvedByWinget -and
                     -not [string]::IsNullOrWhiteSpace([string]$resolvedDownloadId) -and
                     ([string]$resolvedDownloadId -ine $definition.winget_id.Trim())) {
                     throw "Resolved WinGet manifest PackageIdentifier '$resolvedDownloadId' does not match definition winget_id '$($definition.winget_id)'."
@@ -325,58 +327,81 @@ function New-PowerPackerPackage {
                     (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
                     try {
                         $downloadedManifest = ConvertFrom-WingetManifest -InstallerYamlPath $jobDownload.ManifestFiles[0]
-                        $expectedShaLower = ([string]$jobMetadata.InstallerSha256).Trim().ToLowerInvariant()
-                        $expectedUrl = [string]$jobMetadata.InstallerUrl
-                        $expectedLocale = [string](Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerLocale')
+                        $expectedEnrichmentId = if (-not [string]::IsNullOrWhiteSpace([string]$jobMetadata.ResolvedId)) {
+                            [string]$jobMetadata.ResolvedId
+                        } else {
+                            [string]$definition.winget_id
+                        }
+                        $manifestPkgId = [string]$downloadedManifest.PackageIdentifier
+                        $idMatches = (-not [string]::IsNullOrWhiteSpace($manifestPkgId)) -and
+                            ($manifestPkgId.Trim() -ieq $expectedEnrichmentId.Trim())
 
-                        $shaMatchedInstallers = @($downloadedManifest.Installers | Where-Object {
-                            -not [string]::IsNullOrWhiteSpace($expectedShaLower) -and
-                            ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower -and
-                            ([string]::IsNullOrWhiteSpace($expectedUrl) -or ([string]$_.InstallerUrl -eq $expectedUrl))
-                        })
-
-                        if ($shaMatchedInstallers.Count -gt 0) {
-                            $matchedManifest = [pscustomobject]@{
-                                PackageIdentifier = $downloadedManifest.PackageIdentifier
-                                PackageVersion    = $downloadedManifest.PackageVersion
-                                PackageName       = $downloadedManifest.PackageName
-                                Publisher         = $downloadedManifest.Publisher
-                                Moniker           = $downloadedManifest.Moniker
-                                DefaultLocale     = $downloadedManifest.DefaultLocale
-                                ReleaseDate       = $downloadedManifest.ReleaseDate
-                                Installers        = @($shaMatchedInstallers)
-                                RawInstallerYaml  = $downloadedManifest.RawInstallerYaml
-                                RawLocaleYaml     = $downloadedManifest.RawLocaleYaml
-                            }
-
-                            $selectParams = @{
-                                Manifest     = $matchedManifest
-                                RequestedId  = $definition.winget_id
-                                Architecture = $job.WingetArchitecture
-                            }
+                        if ($idMatches) {
+                            $expectedShaLower = ([string]$jobMetadata.InstallerSha256).Trim().ToLowerInvariant()
+                            $expectedUrl = [string]$jobMetadata.InstallerUrl
                             $enrichmentScope = if ($Scope) { $Scope } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope' }
-                            if ($enrichmentScope -in @('user', 'machine')) {
-                                $selectParams.Scope = $enrichmentScope
-                            }
                             $enrichmentType = if ($InstallerType) { $InstallerType } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerType' }
-                            if (-not [string]::IsNullOrWhiteSpace([string]$enrichmentType)) {
-                                $selectParams.InstallerType = [string]$enrichmentType
-                            }
-                            $enrichmentLocale = if ($Locale) { $Locale } else { $expectedLocale }
-                            if (-not [string]::IsNullOrWhiteSpace([string]$enrichmentLocale)) {
-                                $selectParams.Locale = [string]$enrichmentLocale
+                            $enrichmentLocale = if ($Locale) { $Locale } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerLocale' }
+                            $expectedArchNorm = if (Get-Command -Name 'Resolve-WingetNormalizedArchitecture' -ErrorAction SilentlyContinue) {
+                                Resolve-WingetNormalizedArchitecture -Architecture $job.WingetArchitecture
+                            } else {
+                                $job.WingetArchitecture.ToLowerInvariant()
                             }
 
-                            $enriched = Select-WingetManifestInstaller @selectParams
-                            $localeConsistent = [string]::IsNullOrWhiteSpace($expectedLocale) -or
-                                ([string]::IsNullOrWhiteSpace([string]$enriched.InstallerLocale)) -or
-                                ([string]$enriched.InstallerLocale -ieq $expectedLocale)
-                            if ($null -ne $enriched -and
-                                $localeConsistent -and
-                                ([string]$enriched.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower) {
-                                $jobMetadata = $enriched
-                                $job.Metadata = $enriched
+                            $matchingInstallers = @($downloadedManifest.Installers | Where-Object {
+                                (-not [string]::IsNullOrWhiteSpace($expectedShaLower)) -and
+                                ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower -and
+                                ([string]::IsNullOrWhiteSpace($expectedUrl) -or [string]::Equals([string]$_.InstallerUrl, $expectedUrl, [System.StringComparison]::Ordinal)) -and
+                                ([string]::IsNullOrWhiteSpace($expectedArchNorm) -or ([string]$_.Architecture -ieq $expectedArchNorm)) -and
+                                ([string]::IsNullOrWhiteSpace([string]$enrichmentType) -or ([string]$_.InstallerType -ieq [string]$enrichmentType)) -and
+                                ([string]::IsNullOrWhiteSpace([string]$enrichmentLocale) -or [string]::IsNullOrWhiteSpace([string]$_.InstallerLocale) -or ([string]$_.InstallerLocale -ieq [string]$enrichmentLocale)) -and
+                                (
+                                    $enrichmentScope -notin @('user', 'machine') -or
+                                    ([string]$_.Scope -ieq $enrichmentScope) -or
+                                    ([string]::IsNullOrWhiteSpace([string]$_.Scope) -and -not ($enrichmentScope -eq 'user' -and $_.InstallerType -in @('msi', 'wix', 'burn')))
+                                )
+                            })
+
+                            if ($matchingInstallers.Count -gt 1 -and $enrichmentScope -in @('user', 'machine')) {
+                                $explicitScopeMatches = @($matchingInstallers | Where-Object { [string]$_.Scope -ieq $enrichmentScope })
+                                if ($explicitScopeMatches.Count -gt 0) {
+                                    $matchingInstallers = $explicitScopeMatches
+                                }
                             }
+                            if ($matchingInstallers.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace([string]$enrichmentLocale)) {
+                                $explicitLocaleMatches = @($matchingInstallers | Where-Object { [string]$_.InstallerLocale -ieq [string]$enrichmentLocale })
+                                if ($explicitLocaleMatches.Count -gt 0) {
+                                    $matchingInstallers = $explicitLocaleMatches
+                                }
+                            }
+
+                            if ($matchingInstallers.Count -eq 1) {
+                                $matchedManifest = [pscustomobject]@{
+                                    PackageIdentifier = $downloadedManifest.PackageIdentifier
+                                    PackageVersion    = $downloadedManifest.PackageVersion
+                                    PackageName       = $downloadedManifest.PackageName
+                                    Publisher         = $downloadedManifest.Publisher
+                                    Moniker           = $downloadedManifest.Moniker
+                                    DefaultLocale     = $downloadedManifest.DefaultLocale
+                                    ReleaseDate       = $downloadedManifest.ReleaseDate
+                                    Installers        = @($matchingInstallers)
+                                    RawInstallerYaml  = $downloadedManifest.RawInstallerYaml
+                                    RawLocaleYaml     = $downloadedManifest.RawLocaleYaml
+                                }
+
+                                $enriched = Select-WingetManifestInstaller -Manifest $matchedManifest -RequestedId $definition.winget_id
+                                if ($null -ne $enriched -and
+                                    ([string]$enriched.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower) {
+                                    $jobMetadata = $enriched
+                                    $job.Metadata = $enriched
+                                }
+                            }
+                            elseif ($matchingInstallers.Count -gt 1) {
+                                Write-Verbose "Skipping fallback manifest enrichment for '$($definition.winget_id)' ($archSupportLabel): $($matchingInstallers.Count) ambiguous installer entries match."
+                            }
+                        }
+                        else {
+                            Write-Verbose "Skipping fallback manifest enrichment: downloaded manifest PackageIdentifier '$manifestPkgId' does not match '$expectedEnrichmentId'."
                         }
                     }
                     catch {

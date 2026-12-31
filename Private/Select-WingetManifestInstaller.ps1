@@ -131,6 +131,7 @@ function Select-WingetManifestInstaller {
     [pscustomobject]@{
         MetadataSource              = 'winget-manifest'
         ManifestSource              = if ($Manifest.PSObject.Properties['ManifestSource']) { $Manifest.ManifestSource } else { $null }
+        IdResolvedByWinget          = if ($Manifest.PSObject.Properties['IdResolvedByWinget']) { [bool]$Manifest.IdResolvedByWinget } else { $false }
         RawOutput                   = $Manifest.RawInstallerYaml
         RawInstallerYaml            = $Manifest.RawInstallerYaml
         RawLocaleYaml               = $Manifest.RawLocaleYaml

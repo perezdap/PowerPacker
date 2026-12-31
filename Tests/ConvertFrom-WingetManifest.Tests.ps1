@@ -318,5 +318,21 @@ Installers:
 "@
 
         { ConvertFrom-WingetManifest -InstallerYaml $badInstallerIndentYaml -ForceBuiltInYamlParser } | Should -Throw '*Built-in YAML parser*'
+
+        $wrappedDashYaml = @"
+PackageIdentifier: Contoso.WrappedDash
+PackageVersion: 1.0.0
+Description: Supports multiple modes
+  - fast mode and safe mode
+Installers:
+- Architecture: x64
+  InstallerUrl: https://downloads.contoso.test/dash-x64.msi
+  InstallerSha256: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+"@
+
+        $parsedWrappedDash = ConvertFrom-WingetManifest -InstallerYaml $wrappedDashYaml -ForceBuiltInYamlParser
+        $parsedWrappedDash.Installers.Count | Should -Be 1
+        $wrappedMap = ConvertFrom-SimpleYaml -Yaml $wrappedDashYaml -ForceBuiltIn
+        $wrappedMap['Description'] | Should -Be 'Supports multiple modes - fast mode and safe mode'
     }
 }
