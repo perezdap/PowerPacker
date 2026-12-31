@@ -1,3 +1,53 @@
+function Protect-YamlVersionScalars {
+    param([Parameter(Mandatory = $true)][string]$Yaml)
+
+    $lines = @($Yaml -split '\r?\n')
+    $out = [System.Collections.Generic.List[string]]::new($lines.Count)
+    $inBlockScalar = $false
+    $blockParentIndent = -1
+    $pattern = '(?i)(?<![A-Za-z0-9_])((?:PackageVersion|DisplayVersion|MinimumVersion|MinimumOSVersion|ManifestVersion)\s*:\s*)([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}|#|$))'
+
+    foreach ($line in $lines) {
+        if ($inBlockScalar) {
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                $out.Add($line)
+                continue
+            }
+            $indent = 0
+            while ($indent -lt $line.Length -and $line[$indent] -eq ' ') { $indent++ }
+            if ($indent -gt $blockParentIndent) {
+                $out.Add($line)
+                continue
+            }
+            $inBlockScalar = $false
+            $blockParentIndent = -1
+        }
+
+        $trimmed = $line.TrimStart()
+        if ($trimmed.StartsWith('#')) {
+            $out.Add($line)
+            continue
+        }
+
+        $lineIndent = $line.Length - $trimmed.Length
+        $withoutComment = (Remove-YamlInlineComment -Text $trimmed).TrimEnd()
+        if ($withoutComment -match ':\s+[|>](?:[1-9][+-]?|[+-]?[1-9]?)$') {
+            $inBlockScalar = $true
+            $blockParentIndent = $lineIndent
+            $out.Add($line)
+            continue
+        }
+
+        $updated = [regex]::Replace($line, $pattern, {
+            param($m)
+            return $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"'
+        })
+        $out.Add($updated)
+    }
+
+    return ($out -join "`n")
+}
+
 function ConvertFrom-SimpleYaml {
     [CmdletBinding()]
     param(
@@ -27,7 +77,8 @@ function ConvertFrom-SimpleYaml {
         }
 
         if ($yamlCmd) {
-            return ConvertFrom-Yaml -Yaml $cleanYaml -Ordered
+            $protectedYaml = Protect-YamlVersionScalars -Yaml $cleanYaml
+            return ConvertFrom-Yaml -Yaml $protectedYaml -Ordered
         }
     }
 

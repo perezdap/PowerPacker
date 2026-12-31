@@ -417,7 +417,7 @@ function New-PowerPackerPackage {
                                     }
                                     $mergedMetadata['MetadataSource'] = 'winget-manifest'
 
-                                    foreach ($fillIfMissing in @('PackageName', 'Publisher', 'Moniker', 'ReleaseDate', 'InstallerLocale', 'Scope')) {
+                                    foreach ($fillIfMissing in @('Version', 'InstallerUrl', 'InstallerType', 'PackageName', 'Publisher', 'Moniker', 'ReleaseDate', 'InstallerLocale', 'Scope')) {
                                         $existingVal = if ($mergedMetadata.Contains($fillIfMissing)) { $mergedMetadata[$fillIfMissing] } else { $null }
                                         $candidateVal = Get-MetadataOptionalProperty -Object $enriched -PropertyName $fillIfMissing
                                         if (([string]::IsNullOrWhiteSpace([string]$existingVal)) -and (-not [string]::IsNullOrWhiteSpace([string]$candidateVal))) {

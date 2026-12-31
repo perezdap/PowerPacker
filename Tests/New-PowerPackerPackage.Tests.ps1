@@ -928,6 +928,61 @@ Installers:
             $metaLoc.InstallerMetadataByArchitecture.X64.ResolvedVersion | Should -Be '2.0.0'
             $metaLoc.InstallerMetadataByArchitecture.X64.InstallerLocale | Should -Be 'de-DE'
             $metaLoc.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/GERMAN'
+
+            # F17 & F18: Fill missing Version/InstallerUrl/InstallerType from downloaded manifest and preserve unquoted 2.0
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-show'
+                    RawOutput             = 'mock winget show output'
+                    PackageName           = 'Renamed App'
+                    WingetId              = 'OldVendor.OldApp'
+                    RequestedId           = 'OldVendor.OldApp'
+                    ResolvedId            = 'OldVendor.OldApp'
+                    Version               = $null
+                    Publisher             = 'OldVendor'
+                    InstallerType         = $null
+                    InstallerLocale       = $null
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = $null
+                    InstallerSha256       = '1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff'
+                    Scope                 = 'machine'
+                }
+            }
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'App_2.0_x64.msi'
+                $manifestOut = Join-Path $Directory 'App.yaml'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+                Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: OldVendor.OldApp
+PackageVersion: 2.0
+PackageName: Renamed App
+Publisher: OldVendor
+InstallerType: msi
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/app-2.0-x64.msi
+  InstallerSha256: 1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff
+  InstallerSwitches:
+    Silent: /qn
+"@
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @($manifestOut)
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $resFill = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+            $metaFill = Get-Content -LiteralPath $resFill.MetadataPath -Raw | ConvertFrom-Json
+            $metaFill.InstallerMetadataByArchitecture.X64.ResolvedVersion | Should -Be '2.0'
+            $metaFill.InstallerMetadataByArchitecture.X64.InstallerUrl | Should -Be 'https://contoso.test/app-2.0-x64.msi'
+            $metaFill.InstallerMetadataByArchitecture.X64.InstallerType | Should -Be 'msi'
+            $metaFill.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/qn'
         }
         finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }

@@ -335,4 +335,33 @@ Installers:
         $wrappedMap = ConvertFrom-SimpleYaml -Yaml $wrappedDashYaml -ForceBuiltIn
         $wrappedMap['Description'] | Should -Be 'Supports multiple modes - fast mode and safe mode'
     }
+
+    It "Should preserve unquoted dotted version strings like 2.0 across both powershell-yaml and the built-in parser" {
+        $yaml = @"
+PackageIdentifier: Contoso.VersionZero
+PackageVersion: 2.0
+PackageName: Contoso VersionZero
+Publisher: Contoso
+InstallerType: msi
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.DotNet.Runtime.8
+    MinimumVersion: 8.0
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://downloads.contoso.test/v2.0-x64.msi
+  InstallerSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  AppsAndFeaturesEntries:
+  - DisplayName: Contoso VersionZero
+    DisplayVersion: 2.0
+"@
+
+        foreach ($forceBuiltIn in @($false, $true)) {
+            $parsed = ConvertFrom-WingetManifest -InstallerYaml $yaml -ForceBuiltInYamlParser:$forceBuiltIn
+            $parsed.PackageVersion | Should -Be '2.0'
+            $parsed.Installers[0].ArpDisplayVersion | Should -Be '2.0'
+            $parsed.Installers[0].PackageDependencies[0].MinimumVersion | Should -Be '8.0'
+        }
+    }
 }
