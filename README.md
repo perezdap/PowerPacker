@@ -118,6 +118,7 @@ Useful parameters (see [Public/New-PowerPackerPackage.ps1](Public/New-PowerPacke
 | `-EntryScriptName` | PSADT entry script name in the artifact (default: `Invoke-AppDeployToolkit.ps1`). |
 | `-PsadtTemplateZipPath` | Use a local PSADT v4 template zip instead of downloading via `gh`. |
 | `-WingetVersion` / `-WingetSource` | Pin WinGet version or source. |
+| `-ManifestPath` / `-WingetPkgsPath` | Read structured WinGet YAML manifests from a local manifest folder/file or a local `winget-pkgs` clone (also supports `$env:POWERPACKER_WINGET_PKGS_PATH`). |
 | `-Architecture` | Override definition frontmatter (`auto`, `native`, `x64`, `x86`, `arm64`). |
 | `-InstallerType` / `-Locale` | Passed through to WinGet resolution and download. |
 | `-Scope` | `machine` or `user` for WinGet show/download consistency. |
@@ -138,7 +139,9 @@ cd .\Artifacts\VSCodium.VSCodium
 .\Invoke-AppDeployToolkit.ps1 -DeploymentType Uninstall -DeployMode Interactive
 ```
 
-**`artifact-metadata.json` (schema v2)** under `SupportFiles\PowerPacker\` includes, among others: `MetadataSchemaVersion`, `ArchitecturePolicy`, `AvailableArchitectures`, `InstallerFilesByArchitecture`, `InstallerMetadataByArchitecture`, a summary **`Installer`** block (legacy “primary” installer view), `Package` (parsed definition frontmatter and sections), and PSADT template provenance.
+**`artifact-metadata.json` (schema v2)** under `SupportFiles\PowerPacker\` includes, among others: `MetadataSchemaVersion`, `ArchitecturePolicy`, `AvailableArchitectures`, `InstallerFilesByArchitecture`, `InstallerMetadataByArchitecture` (enriched with structured WinGet manifest fields such as `InstallerSwitches`, `SilentSwitch`, `CustomSwitch`, `ExpectedReturnCodes`, `InstallerSuccessCodes`, `ProductCode`, `UpgradeCode`, `ArpDisplayName`, `AppsAndFeaturesEntries`, `PackageFamilyName`, `NestedInstallerType`, `NestedInstallerRelativePath`, and `PackageDependencies`), a summary **`Installer`** block (legacy “primary” installer view), `Package` (parsed definition frontmatter and sections), and PSADT template provenance.
+
+You can also inspect structured WinGet manifest data directly from PowerShell via **`Get-WingetManifest`** (reads local `-ManifestPath`, local `-WingetPkgsPath` / `$env:POWERPACKER_WINGET_PKGS_PATH`, or `microsoft/winget-pkgs` via `gh api`).
 
 > **Tip**: Since artifacts are standard PSADT v4 packages, you can use all standard PSADT parameters like `-DeployMode Silent`, `-DeployMode Interactive`, or `-AllowRebootPassThru`.
 
@@ -148,7 +151,7 @@ cd .\Artifacts\VSCodium.VSCodium
 
 - **Keep WinGet scope consistent**: If the package is intended for machine deployment, use the same scope for both metadata lookup and installer download (for the cmdlet, **`-Scope machine`**; for manual debugging, the same flag on `winget show` and `winget download`). Querying `winget show` without `--scope machine` and then downloading with `--scope machine` can produce mismatched metadata in `artifact-metadata.json`.
 - **Multi-architecture builds verify SHA256**: When installers are downloaded, PowerPacker hashes each payload and fails the build if it does not match the WinGet metadata SHA256 for that architecture.
-- **Per-architecture WinGet logs**: Multi-architecture builds save `winget-show-<arch>.txt` and `winget-download-<arch>.txt` under `SupportFiles\PowerPacker\` instead of a single pair of files.
+- **Per-architecture WinGet logs**: Structured manifest builds save `winget-manifest.installer.yaml` (and `winget-manifest.locale.yaml` when available) plus `winget-download-<arch>.txt` under `SupportFiles\PowerPacker\`. Fallback builds that use `winget show` save `winget-show-<arch>.txt` and `winget-download-<arch>.txt`.
 - **Verify artifact metadata against the downloaded installer**: After packaging, compare the installer filename in `Files/`, the saved WinGet manifest, and `SupportFiles\PowerPacker\artifact-metadata.json`. The URL, SHA256, and scope should all describe the same installer variant.
 - **AST validation (`Test-PSADTAst`)**: The validator expects `Open-ADTSession`, then a **top-level** `try`/`catch` wrapping main logic before the statement that contains `Close-ADTSession`. Scripts that only call `Close-ADTSession` inside `finally` can fail that layout rule. Scripts that read **`InstallerFilesByArchitecture`** must use `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture`, a `switch` mapping, and **`Write-ADTLogEntry`** for selection and fallbacks.
 - **Do not treat `Build/` as a source-of-truth folder**: Reusable deploy scripts should live in a tracked folder, not an ignored scratch directory. This repo uses `Examples\DeployScripts\` for committed reference scripts (see [Examples/DeployScripts/README.md](Examples/DeployScripts/README.md)). Canonical multi-arch selection: `multi-arch.installer.example.ps1`; app-specific examples include `microsoft.visualstudiocode.ps1` and `slacktechnologies.slack.ps1`.
@@ -162,4 +165,4 @@ cd .\Artifacts\VSCodium.VSCodium
 *   `Tests/`: Pester tests; run `Invoke-Pester .\Tests\` from the repository root after installing the [Pester](https://github.com/pester/Pester) module.
 *   `AGENTS.md`: The rulebook you must feed to your AI Agent.
 *   `Private/`: Internal tools (AST validators, parsers, WinGet helpers) used by the module and Agent.
-*   `Public/`: Core cmdlets like `New-PowerPackerPackage`.
+*   `Public/`: Core cmdlets like `New-PowerPackerPackage` and `Get-WingetManifest`.

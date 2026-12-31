@@ -16,7 +16,9 @@ function Save-WingetPackageInstaller {
         [ValidateSet('user', 'machine')]
         [string]$Scope,
 
-        [string]$ExpectedSha256
+        [string]$ExpectedSha256,
+
+        [switch]$SkipIdResolution
     )
 
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
@@ -26,7 +28,12 @@ function Save-WingetPackageInstaller {
         $existingFiles[$file.FullName] = $true
     }
 
-    $resolvedId = Resolve-WingetPackageId -Id $Id -Name $Name -Source $Source
+    $resolvedId = if ($SkipIdResolution) {
+        $Id
+    }
+    else {
+        Resolve-WingetPackageId -Id $Id -Name $Name -Source $Source
+    }
 
     $arguments = @(
         'download'

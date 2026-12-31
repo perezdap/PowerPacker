@@ -30,7 +30,7 @@ Invoke-Pester -Path .\Tests\Test-PSADTAst.Tests.ps1 -FullNameFilter "*Should req
 ```
 Definitions/        ← Human-written Markdown intent files (YAML frontmatter + section headers)
 Private/            ← Internal helpers: AST validator, WinGet wrappers, PSADT template downloader
-Public/             ← Exported cmdlet: New-PowerPackerPackage
+Public/             ← Exported cmdlets: New-PowerPackerPackage, Get-WingetManifest
 Tests/              ← Pester tests (one per Private/Public file)
 Examples/DeployScripts/ ← Tracked reference deploy scripts for reuse
 Artifacts/          ← Agent-generated, ready-to-run PSADT packages (git-ignored)
@@ -94,7 +94,7 @@ ELSE:
 }
 ```
 
-**Consult WinGet**: Use the WinGet MCP to retrieve `ProductCode`, `InstallerUrl`, `InstallerType`, and silent arguments. If the `winget_id` in the definition is missing or incorrect, search for the correct one and notify the user.
+**Consult WinGet**: Prefer `Get-WingetManifest -Id <winget_id>` (from `PowerPacker.psd1`, supporting local `-ManifestPath`, `-WingetPkgsPath`, or `microsoft/winget-pkgs` via `gh api`) or the WinGet MCP to retrieve structured `InstallerSwitches`, `ExpectedReturnCodes`, `InstallerSuccessCodes`, `ProductCode`, `AppsAndFeaturesEntries`, `PackageFamilyName`, ZIP `NestedInstallerRelativePath`, `PackageDependencies`, `InstallerUrl`, and `InstallerType`. If the `winget_id` in the definition is missing or incorrect, search for the correct one and notify the user.
 
 - **Scope Consistency Rule**: If package assembly will use `-Scope machine` or `-Scope user`, pass the same scope to both `winget show` and `winget download`. Do not query metadata unscoped and then download with scope. That mismatch can produce a correct installer in `Files\` but the wrong `InstallerUrl` and `InstallerSha256` in `artifact-metadata.json`. VS Code is a confirmed example: `winget show --scope user` returns `VSCodeUserSetup`, while `winget show --scope machine` returns `VSCodeSetup`.
 
@@ -160,7 +160,7 @@ Before delivering any script or artifact, you MUST:
 ### 5. Artifact Assembly
 Assemble the final package using the `New-PowerPackerPackage` cmdlet.
 - **Architecture policy**: Definitions may include `architecture: auto|native|x64|x86|arm64` (default `auto`). `New-PowerPackerPackage -Architecture` overrides the definition for a single build. `auto` and `native` discover all WinGet architectures PowerPacker can resolve (`x64`, `arm64`, `x86`, `neutral`), deduplicate identical URLs, download each variant, verify SHA256 against WinGet metadata, and emit `MetadataSchemaVersion` 2 fields (`ArchitecturePolicy`, `AvailableArchitectures`, `InstallerFilesByArchitecture`, `InstallerMetadataByArchitecture`) while keeping the legacy `Installer` object populated for compatibility.
-- **WinGet evidence files**: Multi-architecture builds write `winget-show-<arch>.txt` and `winget-download-<arch>.txt` beside `artifact-metadata.json`.
+- **WinGet evidence files**: Structured manifest builds write `winget-manifest.installer.yaml` (and `winget-manifest.locale.yaml` when present) plus `winget-download-<arch>.txt` beside `artifact-metadata.json`. Fallback builds that query `winget show` write `winget-show-<arch>.txt` and `winget-download-<arch>.txt`.
 - **Output**: The artifact will be located in `Artifacts/<package-name>/`.
 - **Toolkit**: Ensure the latest PSADT v4 template is bundled.
 - **Payload**: Verify the installer and WinGet manifest are placed in the `Files/` subdirectory.
@@ -258,7 +258,7 @@ Never hardcode version-specific uninstall paths. Always:
 
 Compare these three things together — they must all describe the same installer variant:
 - Downloaded file in `Files\`
-- Saved WinGet manifest in `SupportFiles\PowerPacker\winget-show.txt`
+- Saved WinGet manifest in `SupportFiles\PowerPacker\winget-manifest.installer.yaml` (or `winget-show-<arch>.txt` for fallback builds)
 - `SupportFiles\PowerPacker\artifact-metadata.json` (URL, SHA256, Scope)
 
 ### Scratch vs. Tracked Files

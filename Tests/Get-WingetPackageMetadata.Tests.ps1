@@ -45,4 +45,74 @@ Installer:
         $result.RequestedScope | Should -Be 'machine'
         $result.RequestedArchitecture | Should -BeNullOrEmpty
     }
+
+    It "Should prefer structured manifest metadata when -ManifestPath is provided" {
+        . "$PSScriptRoot/../Private/ConvertFrom-SimpleYaml.ps1"
+        . "$PSScriptRoot/../Private/Compare-WingetVersion.ps1"
+        . "$PSScriptRoot/../Private/Resolve-WingetInstallerNormalization.ps1"
+        . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
+        . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
+        . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
+        . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
+
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        try {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            Set-Content -LiteralPath (Join-Path $root 'Contoso.Test.installer.yaml') -Value @"
+PackageIdentifier: Contoso.Test
+PackageVersion: 1.2.3
+PackageName: Contoso Test
+Publisher: Contoso
+InstallerType: inno
+InstallerSwitches:
+  Silent: /VERYSILENT /NORESTART
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/setup-x64.exe
+  InstallerSha256: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+  ProductCode: ContosoTest_is1
+"@
+
+            $result = Get-WingetPackageMetadata -Id 'Contoso.Test' -Architecture 'x64' -Scope 'machine' -ManifestPath $root
+            $result.MetadataSource | Should -Be 'winget-manifest'
+            $result.InstallerUrl | Should -Be 'https://contoso.test/setup-x64.exe'
+            $result.SilentSwitch | Should -Be '/VERYSILENT /NORESTART'
+            $result.ProductCode | Should -Be 'ContosoTest_is1'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    It "Should fall back to winget show when structured manifest lookup fails for a custom source" {
+        . "$PSScriptRoot/../Private/ConvertFrom-SimpleYaml.ps1"
+        . "$PSScriptRoot/../Private/Compare-WingetVersion.ps1"
+        . "$PSScriptRoot/../Private/Resolve-WingetInstallerNormalization.ps1"
+        . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
+        . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
+        . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Private/Read-WingetManifestSource.ps1"
+        . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
+
+        function Resolve-WingetPackageId { param([string]$Id) return $Id }
+        function winget {
+            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+            $global:LASTEXITCODE = 0
+@"
+Found Contoso Private [Contoso.Private]
+Version: 1.0.0
+Publisher: Contoso
+Installer:
+  Installer Type: msi
+  Installer Url: https://internal.contoso.test/private.msi
+  Installer SHA256: 6666666666666666666666666666666666666666666666666666666666666666
+"@
+        }
+
+        $result = Get-WingetPackageMetadata -Id 'Contoso.Private' -Source 'corp-private' -Scope 'machine'
+        $result.MetadataSource | Should -Be 'winget-show'
+        $result.InstallerUrl | Should -Be 'https://internal.contoso.test/private.msi'
+    }
 }
