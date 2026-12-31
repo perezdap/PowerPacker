@@ -1,11 +1,137 @@
+function Protect-YamlFlowVersionScalars {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Line,
+        [Parameter(Mandatory = $true)][string[]]$VersionKeys
+    )
+
+    if ([string]::IsNullOrEmpty($Line) -or -not $Line.Contains('{')) {
+        return $Line
+    }
+
+    $sb = [System.Text.StringBuilder]::new($Line.Length + 16)
+    $inSingle = $false
+    $inDouble = $false
+    $escaped = $false
+    $braceDepth = 0
+    $expectFlowKey = $false
+    $i = 0
+
+    while ($i -lt $Line.Length) {
+        $ch = $Line[$i]
+
+        if ($inDouble) {
+            [void]$sb.Append($ch)
+            if ($escaped) { $escaped = $false }
+            elseif ($ch -eq '\') { $escaped = $true }
+            elseif ($ch -eq '"') { $inDouble = $false }
+            $i++
+            continue
+        }
+
+        if ($inSingle) {
+            [void]$sb.Append($ch)
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Line.Length -and $Line[$i + 1] -eq "'") {
+                    [void]$sb.Append($Line[$i + 1])
+                    $i += 2
+                    continue
+                }
+                $inSingle = $false
+            }
+            $i++
+            continue
+        }
+
+        if ($ch -eq '#') {
+            if ($i -eq 0 -or [char]::IsWhiteSpace($Line[$i - 1])) {
+                [void]$sb.Append($Line.Substring($i))
+                break
+            }
+        }
+
+        if ($ch -eq '{') {
+            $braceDepth++
+            $expectFlowKey = $true
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq '}') {
+            if ($braceDepth -gt 0) { $braceDepth-- }
+            $expectFlowKey = $false
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq ',' -and $braceDepth -gt 0) {
+            $expectFlowKey = $true
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($expectFlowKey -and $braceDepth -gt 0) {
+            if ([char]::IsWhiteSpace($ch)) {
+                [void]$sb.Append($ch)
+                $i++
+                continue
+            }
+
+            $rest = $Line.Substring($i)
+            $keyGroup = ($VersionKeys -join '|')
+            $flowMatch = [regex]::Match(
+                $rest,
+                "^(?i)((?:`"(?:$keyGroup)`"|'(?:$keyGroup)'|(?:$keyGroup))\s*:\s+)([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}))"
+            )
+            if ($flowMatch.Success) {
+                [void]$sb.Append($flowMatch.Groups[1].Value)
+                [void]$sb.Append('"')
+                [void]$sb.Append($flowMatch.Groups[2].Value)
+                [void]$sb.Append('"')
+                $i += $flowMatch.Length
+                $expectFlowKey = $false
+                continue
+            }
+
+            $expectFlowKey = $false
+        }
+
+        if ($ch -eq '"') {
+            $inDouble = $true
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        if ($ch -eq "'") {
+            $inSingle = $true
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+
+        [void]$sb.Append($ch)
+        $i++
+    }
+
+    return $sb.ToString()
+}
+
 function Protect-YamlVersionScalars {
     param([Parameter(Mandatory = $true)][string]$Yaml)
+
+    $versionKeys = @('PackageVersion', 'DisplayVersion', 'MinimumVersion', 'MinimumOSVersion', 'ManifestVersion')
+    $keyGroup = ($versionKeys -join '|')
+    $blockPattern = "^(?i)(\s*(?:-\s+)*(?:`"(?:$keyGroup)`"|'(?:$keyGroup)'|(?:$keyGroup))\s*:\s+)([0-9][0-9A-Za-z._+-]*)(\s*(?:#.*)?)$"
 
     $lines = @($Yaml -split '\r?\n')
     $out = [System.Collections.Generic.List[string]]::new($lines.Count)
     $inBlockScalar = $false
     $blockParentIndent = -1
-    $pattern = '(?i)(?<![A-Za-z0-9_])((?:PackageVersion|DisplayVersion|MinimumVersion|MinimumOSVersion|ManifestVersion)\s*:\s*)([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}|#|$))'
 
     foreach ($line in $lines) {
         if ($inBlockScalar) {
@@ -38,11 +164,13 @@ function Protect-YamlVersionScalars {
             continue
         }
 
-        $updated = [regex]::Replace($line, $pattern, {
-            param($m)
-            return $m.Groups[1].Value + '"' + $m.Groups[2].Value + '"'
-        })
-        $out.Add($updated)
+        $blockMatch = [regex]::Match($line, $blockPattern)
+        if ($blockMatch.Success) {
+            $out.Add($blockMatch.Groups[1].Value + '"' + $blockMatch.Groups[2].Value + '"' + $blockMatch.Groups[3].Value)
+            continue
+        }
+
+        $out.Add((Protect-YamlFlowVersionScalars -Line $line -VersionKeys $versionKeys))
     }
 
     return ($out -join "`n")
