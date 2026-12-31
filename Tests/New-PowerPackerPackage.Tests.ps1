@@ -518,4 +518,161 @@ Installers:
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
+
+    It "Should preserve locale and URL on shared-SHA256 fallback enrichment, reject mismatched manifest IDs, and serialize full NestedInstallerFiles" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $templateRoot = Join-Path $root 'template'
+        $artifactRoot = Join-Path $root 'artifacts'
+        $wrongManifestDir = Join-Path $root 'wrong-manifest'
+        $zipManifestDir = Join-Path $root 'zip-manifest'
+        $definitionPath = Join-Path $root 'contoso-app-a.md'
+        $scriptPath = Join-Path $root 'generated-script.ps1'
+        $zipPath = Join-Path $root 'PSAppDeployToolkit_Template_v4.zip'
+
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $templateRoot 'Files'), (Join-Path $templateRoot 'SupportFiles'), $wrongManifestDir, $zipManifestDir | Out-Null
+            Set-Content -LiteralPath (Join-Path $templateRoot 'Invoke-AppDeployToolkit.ps1') -Value "Write-Host 'template'"
+            Compress-Archive -Path (Join-Path $templateRoot '*') -DestinationPath $zipPath -Force
+
+            Set-Content -LiteralPath $definitionPath -Value @"
+---
+winget_id: Contoso.AppA
+name: Contoso App A
+architecture: x64
+---
+
+# Install
+Install silently.
+"@
+            Set-Content -LiteralPath $scriptPath -Value "Write-Host 'generated'"
+
+            # F9: Unrelated manifest for Contoso.AppB must be rejected before download
+            Set-Content -LiteralPath (Join-Path $wrongManifestDir 'Contoso.AppB.installer.yaml') -Value @"
+PackageIdentifier: Contoso.AppB
+PackageVersion: 1.0.0
+PackageName: Contoso App B
+Publisher: Contoso
+InstallerType: msi
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/app-b.msi
+  InstallerSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+"@
+            $script:downloadCalledForWrongApp = $false
+            Mock Save-WingetPackageInstaller {
+                $script:downloadCalledForWrongApp = $true
+                throw 'Save-WingetPackageInstaller must not run for a mismatched manifest.'
+            }
+
+            { New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -ManifestPath $wrongManifestDir -Force } | Should -Throw '*does not match*'
+            $script:downloadCalledForWrongApp | Should -Be $false
+
+            # F11: ZIP manifest with multiple NestedInstallerFiles and PortableCommandAlias
+            Set-Content -LiteralPath (Join-Path $zipManifestDir 'Contoso.AppA.installer.yaml') -Value @"
+PackageIdentifier: Contoso.AppA
+PackageVersion: 2.0.0
+PackageName: Contoso App A
+Publisher: Contoso
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: bin/app-a.exe
+  PortableCommandAlias: appa
+- RelativeFilePath: bin/app-a-cli.exe
+  PortableCommandAlias: appacli
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/app-a-2.0.0.zip
+  InstallerSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+"@
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'Contoso_AppA_2.0.0_x64.zip'
+                Set-Content -LiteralPath $destPath -Value 'zip-payload'
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @()
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $zipRes = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -ManifestPath $zipManifestDir -Force
+            $zipMeta = Get-Content -LiteralPath $zipRes.MetadataPath -Raw | ConvertFrom-Json
+            $zipMeta.InstallerMetadataByArchitecture.X64.NestedInstallerFiles.Count | Should -Be 2
+            $zipMeta.InstallerMetadataByArchitecture.X64.NestedInstallerFiles[0].PortableCommandAlias | Should -Be 'appa'
+            $zipMeta.InstallerMetadataByArchitecture.X64.NestedInstallerFiles[1].RelativeFilePath | Should -Be 'bin/app-a-cli.exe'
+            $zipMeta.InstallerMetadataByArchitecture.X64.NestedInstallerFiles[1].PortableCommandAlias | Should -Be 'appacli'
+            $zipMeta.Installer.NestedInstallerFiles.Count | Should -Be 2
+
+            # F1: German winget-show metadata must not be replaced by English entry sharing the same SHA256
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-show'
+                    RawOutput             = 'mock winget show output'
+                    PackageName           = 'Contoso App A'
+                    WingetId              = 'Contoso.AppA'
+                    RequestedId           = 'Contoso.AppA'
+                    ResolvedId            = 'Contoso.AppA'
+                    Version               = '2.0.0'
+                    Publisher             = 'Contoso'
+                    InstallerType         = 'inno'
+                    InstallerLocale       = 'de-DE'
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = 'https://contoso.test/app-a-de.exe'
+                    InstallerSha256       = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
+                    Scope                 = 'machine'
+                }
+            }
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'Contoso_AppA_de.exe'
+                $manifestOut = Join-Path $Directory 'Contoso.AppA.yaml'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+                Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: Contoso.AppA
+PackageVersion: 2.0.0
+PackageName: Contoso App A
+Publisher: Contoso
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerLocale: en-US
+  InstallerUrl: https://contoso.test/app-a-en.exe
+  InstallerSha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  InstallerSwitches:
+    Silent: /LANG=EN
+- Architecture: x64
+  Scope: machine
+  InstallerLocale: de-DE
+  InstallerUrl: https://contoso.test/app-a-de.exe
+  InstallerSha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  InstallerSwitches:
+    Silent: /LANG=DE
+"@
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @($manifestOut)
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $deRes = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+            $deMeta = Get-Content -LiteralPath $deRes.MetadataPath -Raw | ConvertFrom-Json
+            $deMeta.InstallerMetadataByArchitecture.X64.InstallerLocale | Should -Be 'de-DE'
+            $deMeta.InstallerMetadataByArchitecture.X64.InstallerUrl | Should -Be 'https://contoso.test/app-a-de.exe'
+            $deMeta.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/LANG=DE'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }

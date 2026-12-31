@@ -85,6 +85,7 @@ function New-PowerPackerPackage {
                 'InstallerSuccessCodes',
                 'ExpectedReturnCodes',
                 'AppsAndFeaturesEntries',
+                'NestedInstallerFiles',
                 'PackageDependencies',
                 'SilentSwitchWarnings'
             )) {
@@ -261,6 +262,11 @@ function New-PowerPackerPackage {
                 }
 
                 $resolvedDownloadId = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'ResolvedId'
+                if ($jobMetadataSource -eq 'winget-manifest' -and
+                    -not [string]::IsNullOrWhiteSpace([string]$resolvedDownloadId) -and
+                    ([string]$resolvedDownloadId -ine $definition.winget_id.Trim())) {
+                    throw "Resolved WinGet manifest PackageIdentifier '$resolvedDownloadId' does not match definition winget_id '$($definition.winget_id)'."
+                }
                 $effectiveDownloadId = if (-not [string]::IsNullOrWhiteSpace([string]$resolvedDownloadId)) {
                     [string]$resolvedDownloadId
                 } else {
@@ -320,10 +326,13 @@ function New-PowerPackerPackage {
                     try {
                         $downloadedManifest = ConvertFrom-WingetManifest -InstallerYamlPath $jobDownload.ManifestFiles[0]
                         $expectedShaLower = ([string]$jobMetadata.InstallerSha256).Trim().ToLowerInvariant()
+                        $expectedUrl = [string]$jobMetadata.InstallerUrl
+                        $expectedLocale = [string](Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerLocale')
 
                         $shaMatchedInstallers = @($downloadedManifest.Installers | Where-Object {
                             -not [string]::IsNullOrWhiteSpace($expectedShaLower) -and
-                            ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower
+                            ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower -and
+                            ([string]::IsNullOrWhiteSpace($expectedUrl) -or ([string]$_.InstallerUrl -eq $expectedUrl))
                         })
 
                         if ($shaMatchedInstallers.Count -gt 0) {
@@ -349,15 +358,21 @@ function New-PowerPackerPackage {
                             if ($enrichmentScope -in @('user', 'machine')) {
                                 $selectParams.Scope = $enrichmentScope
                             }
-                            if ($InstallerType) {
-                                $selectParams.InstallerType = $InstallerType
+                            $enrichmentType = if ($InstallerType) { $InstallerType } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'InstallerType' }
+                            if (-not [string]::IsNullOrWhiteSpace([string]$enrichmentType)) {
+                                $selectParams.InstallerType = [string]$enrichmentType
                             }
-                            if ($Locale) {
-                                $selectParams.Locale = $Locale
+                            $enrichmentLocale = if ($Locale) { $Locale } else { $expectedLocale }
+                            if (-not [string]::IsNullOrWhiteSpace([string]$enrichmentLocale)) {
+                                $selectParams.Locale = [string]$enrichmentLocale
                             }
 
                             $enriched = Select-WingetManifestInstaller @selectParams
+                            $localeConsistent = [string]::IsNullOrWhiteSpace($expectedLocale) -or
+                                ([string]::IsNullOrWhiteSpace([string]$enriched.InstallerLocale)) -or
+                                ([string]$enriched.InstallerLocale -ieq $expectedLocale)
                             if ($null -ne $enriched -and
+                                $localeConsistent -and
                                 ([string]$enriched.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower) {
                                 $jobMetadata = $enriched
                                 $job.Metadata = $enriched

@@ -279,4 +279,44 @@ Installers: [{ Architecture: arm64, InstallerUrl: https://downloads.contoso.test
         $parsedFlowList.Installers[0].Architecture | Should -Be 'arm64'
         $parsedFlowList.Installers[0].InstallerUrl | Should -Be 'https://downloads.contoso.test/flow-arm64.exe'
     }
+
+    It "Should handle multi-space sequence indentation and reject mis-indented sibling keys instead of combining or discarding them" {
+        $multiSpaceYaml = @"
+PackageIdentifier: Contoso.MultiSpace
+PackageVersion: 1.0.0
+Installers:
+-   Architecture: x64
+    InstallerUrl: https://downloads.contoso.test/multi-x64.msi
+    InstallerSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+"@
+
+        $parsedMulti = ConvertFrom-WingetManifest -InstallerYaml $multiSpaceYaml -ForceBuiltInYamlParser
+        $parsedMulti.Installers.Count | Should -Be 1
+        $parsedMulti.Installers[0].InstallerUrl | Should -Be 'https://downloads.contoso.test/multi-x64.msi'
+
+        $badSwitchIndentYaml = @"
+PackageIdentifier: Contoso.BadSwitches
+PackageVersion: 1.0.0
+InstallerSwitches:
+  Silent: /S
+    Custom: /ALLUSERS
+Installers:
+- Architecture: x64
+  InstallerUrl: https://downloads.contoso.test/bad-x64.exe
+  InstallerSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+"@
+
+        { ConvertFrom-WingetManifest -InstallerYaml $badSwitchIndentYaml -ForceBuiltInYamlParser } | Should -Throw '*Built-in YAML parser*'
+
+        $badInstallerIndentYaml = @"
+PackageIdentifier: Contoso.BadInstallerIndent
+PackageVersion: 1.0.0
+Installers:
+- Architecture: x64
+    InstallerUrl: https://downloads.contoso.test/bad-x64.msi
+    InstallerSha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+"@
+
+        { ConvertFrom-WingetManifest -InstallerYaml $badInstallerIndentYaml -ForceBuiltInYamlParser } | Should -Throw '*Built-in YAML parser*'
+    }
 }

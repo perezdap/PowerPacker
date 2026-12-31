@@ -202,6 +202,7 @@ Installers:
             $fromEnv.PackageVersion | Should -Be '2.0.0'
 
             { Get-WingetManifest -Id 'Contoso.Single' -Source 'private-corp' } | Should -Throw '*custom WinGet source*'
+            { Get-WingetManifest -Id 'Contoso.DifferentApp' -ManifestPath $mergedPath } | Should -Throw '*does not match requested package id*'
         }
         finally {
             $env:POWERPACKER_WINGET_PKGS_PATH = $previousEnv

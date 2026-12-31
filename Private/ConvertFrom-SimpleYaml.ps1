@@ -490,10 +490,14 @@ function Read-YamlContinuedScalar {
         return ConvertFrom-YamlScalar -Text $combined
     }
 
-    # Plain scalar: fold any continuation lines indented deeper than the parent key
+    # Plain scalar: fold continuation lines indented deeper than the parent key,
+    # but never swallow sequence entries or mapping key-value lines.
     while ($State.Pos -lt $State.Entries.Count) {
         $next = $State.Entries[$State.Pos]
         if ($next.Indent -le $ParentIndent) {
+            break
+        }
+        if ((Test-YamlSequenceLine -Content $next.Content) -or (Split-YamlKeyValue -Text $next.Content).IsKeyValue) {
             break
         }
         $part = (Remove-YamlInlineComment -Text $next.Content).Trim()
@@ -571,7 +575,11 @@ function Read-SimpleYamlSequence {
         $kv = Split-YamlKeyValue -Text $afterDash
         if ($kv.IsKeyValue) {
             $itemMap = [ordered]@{}
-            $itemIndent = $SeqIndent + 2
+            $leadingSpacesAfterDash = 0
+            while ((1 + $leadingSpacesAfterDash) -lt $entry.Content.Length -and $entry.Content[1 + $leadingSpacesAfterDash] -eq ' ') {
+                $leadingSpacesAfterDash++
+            }
+            $itemIndent = $SeqIndent + 1 + $leadingSpacesAfterDash
             $rawValClean = (Remove-YamlInlineComment -Text $kv.RawValue).Trim()
 
             if ($rawValClean -match '^[|>](?:[1-9][+-]?|[+-]?[1-9]?)$') {
@@ -595,9 +603,8 @@ function Read-SimpleYamlSequence {
                 $itemMap[$kv.Key] = Read-YamlContinuedScalar -State $State -ParentIndent $itemIndent -InitialText $kv.RawValue
             }
 
-            if ($State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].Indent -gt $SeqIndent) {
-                $restIndent = $State.Entries[$State.Pos].Indent
-                $restMap = Read-SimpleYamlMapping -State $State -MapIndent $restIndent
+            if ($State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].Indent -eq $itemIndent) {
+                $restMap = Read-SimpleYamlMapping -State $State -MapIndent $itemIndent
                 if ($restMap -is [System.Collections.IDictionary]) {
                     foreach ($k in $restMap.Keys) {
                         $itemMap[$k] = $restMap[$k]

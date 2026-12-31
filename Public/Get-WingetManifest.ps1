@@ -14,6 +14,16 @@ function Get-WingetManifest {
         [string]$WingetPkgsPath
     )
 
+    $assertManifestIdMatches = {
+        param([pscustomobject]$ParsedManifest, [string]$ExpectedId)
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedId) -and
+            -not [string]::IsNullOrWhiteSpace([string]$ParsedManifest.PackageIdentifier) -and
+            ($ParsedManifest.PackageIdentifier -ine $ExpectedId.Trim())) {
+            throw "WinGet manifest PackageIdentifier '$($ParsedManifest.PackageIdentifier)' does not match requested package id '$ExpectedId'."
+        }
+        return $ParsedManifest
+    }
+
     if (-not [string]::IsNullOrWhiteSpace($ManifestPath)) {
         if (-not (Test-Path -LiteralPath $ManifestPath)) {
             throw "Manifest path '$ManifestPath' was not found."
@@ -23,10 +33,11 @@ function Get-WingetManifest {
             $parsed = ConvertFrom-WingetManifest -InstallerYamlPath $ManifestPath
             $parsed | Add-Member -NotePropertyName 'ManifestSource' -NotePropertyValue 'local-path' -Force
             $parsed | Add-Member -NotePropertyName 'ManifestLocation' -NotePropertyValue ([System.IO.Path]::GetFullPath($ManifestPath)) -Force
-            return $parsed
+            return (& $assertManifestIdMatches $parsed $Id)
         }
 
-        return Read-WingetManifestFromDirectory -DirectoryPath $ManifestPath -ManifestSource 'local-path'
+        $parsedDir = Read-WingetManifestFromDirectory -DirectoryPath $ManifestPath -ManifestSource 'local-path'
+        return (& $assertManifestIdMatches $parsedDir $Id)
     }
 
     if ([string]::IsNullOrWhiteSpace($Id)) {
@@ -77,11 +88,13 @@ function Get-WingetManifest {
             $targetVersionDir = Join-Path $packageDir $latestVersion
         }
 
-        return Read-WingetManifestFromDirectory -DirectoryPath $targetVersionDir -ManifestSource 'local-winget-pkgs'
+        $parsedLocal = Read-WingetManifestFromDirectory -DirectoryPath $targetVersionDir -ManifestSource 'local-winget-pkgs'
+        return (& $assertManifestIdMatches $parsedLocal $Id)
     }
 
     try {
-        return Read-WingetManifestFromGitHub -Id $Id -Version $Version
+        $parsedGitHub = Read-WingetManifestFromGitHub -Id $Id -Version $Version
+        return (& $assertManifestIdMatches $parsedGitHub $Id)
     }
     catch {
         $firstError = $_
@@ -89,7 +102,8 @@ function Get-WingetManifest {
             try {
                 $resolvedId = Resolve-WingetPackageId -Id $Id -Name $Name -Source $Source
                 if ($resolvedId -and ($resolvedId -cne $Id)) {
-                    return Read-WingetManifestFromGitHub -Id $resolvedId -Version $Version
+                    $parsedResolved = Read-WingetManifestFromGitHub -Id $resolvedId -Version $Version
+                    return (& $assertManifestIdMatches $parsedResolved $resolvedId)
                 }
             }
             catch {
