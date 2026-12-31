@@ -11,8 +11,61 @@ function Get-WingetPackageMetadata {
         [string]$InstallerType,
         [string]$Locale,
         [ValidateSet('user', 'machine')]
-        [string]$Scope
+        [string]$Scope,
+
+        [string]$ManifestPath,
+        [string]$WingetPkgsPath,
+        [pscustomobject]$Manifest
     )
+
+    $hasExplicitManifestSource = (-not [string]::IsNullOrWhiteSpace($ManifestPath)) -or
+        (-not [string]::IsNullOrWhiteSpace($WingetPkgsPath)) -or
+        ($null -ne $Manifest)
+
+    if ((Get-Command -Name 'Get-WingetManifest' -ErrorAction SilentlyContinue) -and
+        (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
+        $loadedManifest = $Manifest
+        if ($null -eq $loadedManifest) {
+            $manifestParams = @{
+                Id = $Id
+            }
+            if ($Name) { $manifestParams.Name = $Name }
+            if ($Version) { $manifestParams.Version = $Version }
+            if ($Source) { $manifestParams.Source = $Source }
+            if ($ManifestPath) { $manifestParams.ManifestPath = $ManifestPath }
+            if ($WingetPkgsPath) { $manifestParams.WingetPkgsPath = $WingetPkgsPath }
+
+            try {
+                $loadedManifest = Get-WingetManifest @manifestParams
+            }
+            catch {
+                if ($hasExplicitManifestSource) {
+                    throw
+                }
+                Write-Verbose "Structured WinGet manifest lookup failed for '$Id': $($_.Exception.Message). Falling back to winget show."
+                $loadedManifest = $null
+            }
+        }
+
+        if ($null -ne $loadedManifest) {
+            $selectParams = @{
+                Manifest    = $loadedManifest
+                RequestedId = $Id
+            }
+            if ($Architecture) { $selectParams.Architecture = $Architecture }
+            if ($Scope) { $selectParams.Scope = $Scope }
+            if ($InstallerType) { $selectParams.InstallerType = $InstallerType }
+            if ($Locale) { $selectParams.Locale = $Locale }
+            if ($Version) { $selectParams.RequestedVersion = $Version }
+
+            $selected = Select-WingetManifestInstaller @selectParams
+            if ($null -eq $selected) {
+                throw "No matching installer was found in the WinGet manifest for '$Id' (Architecture='$Architecture', Scope='$Scope', InstallerType='$InstallerType', Locale='$Locale')."
+            }
+
+            return $selected
+        }
+    }
 
     $resolvedId = Resolve-WingetPackageId -Id $Id -Name $Name -Source $Source
 
@@ -44,6 +97,7 @@ function Get-WingetPackageMetadata {
 
     $parsed = ConvertFrom-WingetShowOutput -Text $output
     [pscustomobject]@{
+        MetadataSource        = 'winget-show'
         RawOutput             = $output.Trim()
         PackageName           = $parsed.Name
         WingetId              = $parsed.Id
@@ -58,6 +112,7 @@ function Get-WingetPackageMetadata {
         InstallerUrl          = $parsed.Installer.Url
         InstallerSha256       = $parsed.Installer.Sha256
         ReleaseDate           = $parsed.Installer.ReleaseDate
+        Scope                 = $Scope
         RequestedVersion      = $Version
         RequestedScope        = $Scope
         RequestedArchitecture = $Architecture

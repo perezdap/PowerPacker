@@ -10,7 +10,10 @@ function Resolve-WingetArchitectures {
         [string]$InstallerType,
         [string]$Locale,
         [ValidateSet('user', 'machine')]
-        [string]$Scope
+        [string]$Scope,
+
+        [string]$ManifestPath,
+        [string]$WingetPkgsPath
     )
 
     $probeDefinitions = @(
@@ -23,11 +26,75 @@ function Resolve-WingetArchitectures {
     $items = [System.Collections.Generic.List[object]]::new()
     $seenInstallerUrls = @{}
 
+    $hasExplicitManifestSource = (-not [string]::IsNullOrWhiteSpace($ManifestPath)) -or
+        (-not [string]::IsNullOrWhiteSpace($WingetPkgsPath))
+
+    if ((Get-Command -Name 'Get-WingetManifest' -ErrorAction SilentlyContinue) -and
+        (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
+        $manifestParams = @{
+            Id = $Id
+        }
+        if ($Name) { $manifestParams.Name = $Name }
+        if ($Version) { $manifestParams.Version = $Version }
+        if ($Source) { $manifestParams.Source = $Source }
+        if ($ManifestPath) { $manifestParams.ManifestPath = $ManifestPath }
+        if ($WingetPkgsPath) { $manifestParams.WingetPkgsPath = $WingetPkgsPath }
+
+        $loadedManifest = $null
+        try {
+            $loadedManifest = Get-WingetManifest @manifestParams
+        }
+        catch {
+            if ($hasExplicitManifestSource) {
+                throw
+            }
+            Write-Verbose "Structured WinGet manifest lookup failed for '$Id': $($_.Exception.Message). Falling back to per-architecture winget show probing."
+            $loadedManifest = $null
+        }
+
+        if ($null -ne $loadedManifest) {
+            foreach ($probe in $probeDefinitions) {
+                $selectParams = @{
+                    Manifest     = $loadedManifest
+                    RequestedId  = $Id
+                    Architecture = $probe.Winget
+                }
+                if ($Scope) { $selectParams.Scope = $Scope }
+                if ($InstallerType) { $selectParams.InstallerType = $InstallerType }
+                if ($Locale) { $selectParams.Locale = $Locale }
+                if ($Version) { $selectParams.RequestedVersion = $Version }
+
+                $metadata = Select-WingetManifestInstaller @selectParams
+                if ($null -eq $metadata -or [string]::IsNullOrWhiteSpace($metadata.InstallerUrl)) {
+                    continue
+                }
+
+                if ($seenInstallerUrls.ContainsKey($metadata.InstallerUrl)) {
+                    continue
+                }
+
+                $seenInstallerUrls[$metadata.InstallerUrl] = $true
+                $items.Add(
+                    [pscustomobject]@{
+                        CanonicalLabel     = $probe.Canonical
+                        WingetArchitecture = $probe.Winget
+                        Metadata           = $metadata
+                    }
+                )
+            }
+
+            return [pscustomobject]@{
+                Items    = @($items)
+                Manifest = $loadedManifest
+            }
+        }
+    }
+
     foreach ($probe in $probeDefinitions) {
         $metadataParams = @{
-            Id            = $Id
-            Name          = $Name
-            Architecture  = $probe.Winget
+            Id           = $Id
+            Name         = $Name
+            Architecture = $probe.Winget
         }
 
         if ($Version) {

@@ -1,0 +1,540 @@
+function ConvertFrom-SimpleYaml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Yaml,
+
+        [switch]$ForceBuiltIn
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Yaml)) {
+        return $null
+    }
+
+    $cleanYaml = $Yaml.TrimStart([char]0xFEFF)
+
+    if (-not $ForceBuiltIn) {
+        $yamlCmd = Get-Command -Name 'ConvertFrom-Yaml' -ErrorAction SilentlyContinue
+        if (-not $yamlCmd) {
+            try {
+                Import-Module -Name 'powershell-yaml' -ErrorAction Stop | Out-Null
+                $yamlCmd = Get-Command -Name 'ConvertFrom-Yaml' -ErrorAction SilentlyContinue
+            }
+            catch {
+                $yamlCmd = $null
+            }
+        }
+
+        if ($yamlCmd) {
+            return ConvertFrom-Yaml -Yaml $cleanYaml -Ordered
+        }
+    }
+
+    return ConvertFrom-SimpleYamlFallback -Yaml $cleanYaml
+}
+
+function ConvertFrom-SimpleYamlFallback {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Yaml
+    )
+
+    $rawLines = @($Yaml -split '\r?\n')
+    $entries = [System.Collections.Generic.List[object]]::new()
+
+    for ($idx = 0; $idx -lt $rawLines.Count; $idx++) {
+        $line = $rawLines[$idx]
+        $trimmed = $line.Trim()
+        if ([string]::IsNullOrEmpty($trimmed)) { continue }
+        if ($trimmed.StartsWith('#')) { continue }
+        if ($trimmed -eq '---' -or $trimmed -eq '...') { continue }
+
+        $indent = 0
+        while ($indent -lt $line.Length -and $line[$indent] -eq ' ') {
+            $indent++
+        }
+
+        $entries.Add([pscustomobject]@{
+            Indent  = $indent
+            Raw     = $line
+            Content = $line.Substring($indent)
+            LineNo  = $idx
+        })
+    }
+
+    if ($entries.Count -eq 0) {
+        return $null
+    }
+
+    $state = [pscustomobject]@{
+        Entries  = $entries
+        RawLines = $rawLines
+        Pos      = 0
+    }
+
+    return Read-SimpleYamlNode -State $state -MinIndent 0
+}
+
+function Remove-YamlInlineComment {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return ''
+    }
+
+    $inSingle = $false
+    $inDouble = $false
+    $escaped = $false
+
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        if ($inDouble) {
+            if ($escaped) {
+                $escaped = $false
+                continue
+            }
+            if ($ch -eq '\') {
+                $escaped = $true
+                continue
+            }
+            if ($ch -eq '"') {
+                $inDouble = $false
+            }
+            continue
+        }
+
+        if ($inSingle) {
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Text.Length -and $Text[$i + 1] -eq "'") {
+                    $i++
+                    continue
+                }
+                $inSingle = $false
+            }
+            continue
+        }
+
+        if ($ch -eq "'") {
+            $inSingle = $true
+            continue
+        }
+        if ($ch -eq '"') {
+            $inDouble = $true
+            continue
+        }
+        if ($ch -eq '#' -and ($i -eq 0 -or [char]::IsWhiteSpace($Text[$i - 1]))) {
+            return $Text.Substring(0, $i).TrimEnd()
+        }
+    }
+
+    return $Text.TrimEnd()
+}
+
+function Split-YamlKeyValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return [pscustomobject]@{
+            IsKeyValue = $false
+            Key        = $null
+            RawValue   = $null
+        }
+    }
+
+    $inSingle = $false
+    $inDouble = $false
+    $escaped = $false
+
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        if ($inDouble) {
+            if ($escaped) { $escaped = $false; continue }
+            if ($ch -eq '\') { $escaped = $true; continue }
+            if ($ch -eq '"') { $inDouble = $false }
+            continue
+        }
+        if ($inSingle) {
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Text.Length -and $Text[$i + 1] -eq "'") { $i++; continue }
+                $inSingle = $false
+            }
+            continue
+        }
+        if ($ch -eq "'") { $inSingle = $true; continue }
+        if ($ch -eq '"') { $inDouble = $true; continue }
+
+        if ($ch -eq ':') {
+            $isBoundary = ($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1])
+            if ($isBoundary) {
+                $rawKey = $Text.Substring(0, $i).Trim()
+                $rawVal = if ($i + 1 -lt $Text.Length) { $Text.Substring($i + 1).Trim() } else { '' }
+                return [pscustomobject]@{
+                    IsKeyValue = $true
+                    Key        = [string](ConvertFrom-YamlScalar -Text $rawKey)
+                    RawValue   = $rawVal
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        IsKeyValue = $false
+        Key        = $null
+        RawValue   = $null
+    }
+}
+
+function Split-YamlFlowElements {
+    param([Parameter(Mandatory = $true)][string]$Inner)
+
+    $items = [System.Collections.Generic.List[string]]::new()
+    $current = [System.Text.StringBuilder]::new()
+    $inSingle = $false
+    $inDouble = $false
+    $escaped = $false
+    $depth = 0
+
+    for ($i = 0; $i -lt $Inner.Length; $i++) {
+        $ch = $Inner[$i]
+        if ($inDouble) {
+            [void]$current.Append($ch)
+            if ($escaped) { $escaped = $false; continue }
+            if ($ch -eq '\') { $escaped = $true; continue }
+            if ($ch -eq '"') { $inDouble = $false }
+            continue
+        }
+        if ($inSingle) {
+            [void]$current.Append($ch)
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Inner.Length -and $Inner[$i + 1] -eq "'") {
+                    [void]$current.Append($Inner[$i + 1])
+                    $i++
+                    continue
+                }
+                $inSingle = $false
+            }
+            continue
+        }
+        if ($ch -eq "'") { $inSingle = $true; [void]$current.Append($ch); continue }
+        if ($ch -eq '"') { $inDouble = $true; [void]$current.Append($ch); continue }
+        if ($ch -in @('[', '{')) { $depth++; [void]$current.Append($ch); continue }
+        if ($ch -in @(']', '}')) { $depth--; [void]$current.Append($ch); continue }
+
+        if ($ch -eq ',' -and $depth -eq 0) {
+            $items.Add($current.ToString().Trim())
+            $null = $current.Clear()
+            continue
+        }
+
+        [void]$current.Append($ch)
+    }
+
+    $tail = $current.ToString().Trim()
+    if ($tail.Length -gt 0) {
+        $items.Add($tail)
+    }
+
+    return @($items)
+}
+
+function ConvertFrom-YamlScalar {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    $cleaned = (Remove-YamlInlineComment -Text $Text).Trim()
+    if ([string]::IsNullOrEmpty($cleaned)) {
+        return ''
+    }
+
+    if ($cleaned.Length -ge 2 -and $cleaned.StartsWith("'") -and $cleaned.EndsWith("'")) {
+        return $cleaned.Substring(1, $cleaned.Length - 2).Replace("''", "'")
+    }
+
+    if ($cleaned.Length -ge 2 -and $cleaned.StartsWith('"') -and $cleaned.EndsWith('"')) {
+        $inner = $cleaned.Substring(1, $cleaned.Length - 2)
+        $sb = [System.Text.StringBuilder]::new()
+        for ($i = 0; $i -lt $inner.Length; $i++) {
+            $ch = $inner[$i]
+            if ($ch -eq '\' -and $i + 1 -lt $inner.Length) {
+                $next = $inner[$i + 1]
+                switch ($next) {
+                    'n' { [void]$sb.Append("`n") }
+                    'r' { [void]$sb.Append("`r") }
+                    't' { [void]$sb.Append("`t") }
+                    '"' { [void]$sb.Append('"') }
+                    '\' { [void]$sb.Append('\') }
+                    default { [void]$sb.Append($next) }
+                }
+                $i++
+            }
+            else {
+                [void]$sb.Append($ch)
+            }
+        }
+        return $sb.ToString()
+    }
+
+    if ($cleaned.StartsWith('[') -and $cleaned.EndsWith(']')) {
+        $inner = $cleaned.Substring(1, $cleaned.Length - 2).Trim()
+        if ([string]::IsNullOrEmpty($inner)) { return @() }
+        $list = [System.Collections.Generic.List[object]]::new()
+        foreach ($part in (Split-YamlFlowElements -Inner $inner)) {
+            $list.Add((ConvertFrom-YamlScalar -Text $part))
+        }
+        return @($list)
+    }
+
+    if ($cleaned.StartsWith('{') -and $cleaned.EndsWith('}')) {
+        $inner = $cleaned.Substring(1, $cleaned.Length - 2).Trim()
+        $map = [ordered]@{}
+        if ([string]::IsNullOrEmpty($inner)) { return $map }
+        foreach ($part in (Split-YamlFlowElements -Inner $inner)) {
+            $kv = Split-YamlKeyValue -Text $part
+            if ($kv.IsKeyValue) {
+                $map[$kv.Key] = ConvertFrom-YamlScalar -Text $kv.RawValue
+            }
+        }
+        return $map
+    }
+
+    if ($cleaned -ceq 'null' -or $cleaned -ceq 'Null' -or $cleaned -ceq 'NULL' -or $cleaned -eq '~') {
+        return $null
+    }
+
+    if ($cleaned -ceq 'true' -or $cleaned -ceq 'True' -or $cleaned -ceq 'TRUE') {
+        return $true
+    }
+
+    if ($cleaned -ceq 'false' -or $cleaned -ceq 'False' -or $cleaned -ceq 'FALSE') {
+        return $false
+    }
+
+    if ($cleaned -match '^-?(?:0|[1-9][0-9]*)$') {
+        $intVal = [long]0
+        if ([long]::TryParse($cleaned, [ref]$intVal)) {
+            if ($intVal -ge [int]::MinValue -and $intVal -le [int]::MaxValue) {
+                return [int]$intVal
+            }
+            return $intVal
+        }
+    }
+
+    return $cleaned
+}
+
+function Read-YamlBlockScalar {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][int]$ParentIndent,
+        [Parameter(Mandatory = $true)][string]$Indicator
+    )
+
+    $folded = $Indicator.StartsWith('>')
+    $chomp = if ($Indicator.EndsWith('-')) { 'strip' } elseif ($Indicator.EndsWith('+')) { 'keep' } else { 'clip' }
+
+    $startEntry = $State.Entries[$State.Pos - 1]
+    $blockIndent = $null
+    $lastLineNo = $startEntry.LineNo
+    $collected = [System.Collections.Generic.List[string]]::new()
+
+    while ($State.Pos -lt $State.Entries.Count) {
+        $next = $State.Entries[$State.Pos]
+        if ($next.Indent -le $ParentIndent) {
+            break
+        }
+
+        if ($null -eq $blockIndent) {
+            $blockIndent = $next.Indent
+        }
+
+        # Preserve blank lines between block lines
+        for ($blankIdx = $lastLineNo + 1; $blankIdx -lt $next.LineNo; $blankIdx++) {
+            if ($State.RawLines[$blankIdx].Trim().Length -eq 0) {
+                $collected.Add('')
+            }
+        }
+
+        $sliceStart = [Math]::Min($blockIndent, $next.Raw.Length)
+        $collected.Add($next.Raw.Substring($sliceStart))
+        $lastLineNo = $next.LineNo
+        $State.Pos++
+    }
+
+    $text = if ($folded) {
+        ($collected -join ' ').Trim()
+    }
+    else {
+        $collected -join "`n"
+    }
+
+    if ($chomp -eq 'strip') {
+        return $text.TrimEnd("`r", "`n")
+    }
+    if ($chomp -eq 'clip' -and $text.Length -gt 0) {
+        return $text.TrimEnd("`r", "`n") + "`n"
+    }
+    return $text
+}
+
+function Test-YamlSequenceLine {
+    param([Parameter(Mandatory = $true)][string]$Content)
+    return ($Content -eq '-') -or $Content.StartsWith('- ')
+}
+
+function Read-SimpleYamlNode {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][int]$MinIndent
+    )
+
+    if ($State.Pos -ge $State.Entries.Count) {
+        return $null
+    }
+
+    $first = $State.Entries[$State.Pos]
+    if ($first.Indent -lt $MinIndent) {
+        return $null
+    }
+
+    if (Test-YamlSequenceLine -Content $first.Content) {
+        return Read-SimpleYamlSequence -State $State -SeqIndent $first.Indent
+    }
+
+    return Read-SimpleYamlMapping -State $State -MapIndent $first.Indent
+}
+
+function Read-SimpleYamlSequence {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][int]$SeqIndent
+    )
+
+    $items = [System.Collections.Generic.List[object]]::new()
+
+    while ($State.Pos -lt $State.Entries.Count) {
+        $entry = $State.Entries[$State.Pos]
+        if ($entry.Indent -ne $SeqIndent -or -not (Test-YamlSequenceLine -Content $entry.Content)) {
+            break
+        }
+
+        $State.Pos++
+        $afterDash = if ($entry.Content.Length -gt 1) { $entry.Content.Substring(1).TrimStart() } else { '' }
+        $afterDashClean = (Remove-YamlInlineComment -Text $afterDash).Trim()
+
+        if ([string]::IsNullOrEmpty($afterDashClean)) {
+            if ($State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].Indent -gt $SeqIndent) {
+                $items.Add((Read-SimpleYamlNode -State $State -MinIndent ($SeqIndent + 1)))
+            }
+            else {
+                $items.Add($null)
+            }
+            continue
+        }
+
+        $kv = Split-YamlKeyValue -Text $afterDash
+        if ($kv.IsKeyValue) {
+            $itemMap = [ordered]@{}
+            $itemIndent = $SeqIndent + 2
+            $rawValClean = (Remove-YamlInlineComment -Text $kv.RawValue).Trim()
+
+            if ($rawValClean -match '^[|>][+-]?$') {
+                $itemMap[$kv.Key] = Read-YamlBlockScalar -State $State -ParentIndent $itemIndent -Indicator $rawValClean
+            }
+            elseif ([string]::IsNullOrEmpty($rawValClean)) {
+                if ($State.Pos -lt $State.Entries.Count) {
+                    $peek = $State.Entries[$State.Pos]
+                    if ($peek.Indent -gt $itemIndent -or ($peek.Indent -eq $itemIndent -and (Test-YamlSequenceLine -Content $peek.Content))) {
+                        $itemMap[$kv.Key] = Read-SimpleYamlNode -State $State -MinIndent $itemIndent
+                    }
+                    else {
+                        $itemMap[$kv.Key] = $null
+                    }
+                }
+                else {
+                    $itemMap[$kv.Key] = $null
+                }
+            }
+            else {
+                $itemMap[$kv.Key] = ConvertFrom-YamlScalar -Text $kv.RawValue
+            }
+
+            if ($State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].Indent -gt $SeqIndent) {
+                $restIndent = $State.Entries[$State.Pos].Indent
+                $restMap = Read-SimpleYamlMapping -State $State -MapIndent $restIndent
+                if ($restMap -is [System.Collections.IDictionary]) {
+                    foreach ($k in $restMap.Keys) {
+                        $itemMap[$k] = $restMap[$k]
+                    }
+                }
+            }
+
+            $items.Add($itemMap)
+            continue
+        }
+
+        $items.Add((ConvertFrom-YamlScalar -Text $afterDash))
+    }
+
+    return , @($items)
+}
+
+function Read-SimpleYamlMapping {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][int]$MapIndent
+    )
+
+    $map = [ordered]@{}
+
+    while ($State.Pos -lt $State.Entries.Count) {
+        $entry = $State.Entries[$State.Pos]
+        if ($entry.Indent -ne $MapIndent) {
+            break
+        }
+        if (Test-YamlSequenceLine -Content $entry.Content) {
+            break
+        }
+
+        $kv = Split-YamlKeyValue -Text $entry.Content
+        if (-not $kv.IsKeyValue) {
+            break
+        }
+
+        $State.Pos++
+        $rawValClean = (Remove-YamlInlineComment -Text $kv.RawValue).Trim()
+
+        if ($rawValClean -match '^[|>][+-]?$') {
+            $map[$kv.Key] = Read-YamlBlockScalar -State $State -ParentIndent $MapIndent -Indicator $rawValClean
+            continue
+        }
+
+        if ([string]::IsNullOrEmpty($rawValClean)) {
+            if ($State.Pos -lt $State.Entries.Count) {
+                $peek = $State.Entries[$State.Pos]
+                if ($peek.Indent -gt $MapIndent -or ($peek.Indent -eq $MapIndent -and (Test-YamlSequenceLine -Content $peek.Content))) {
+                    $map[$kv.Key] = Read-SimpleYamlNode -State $State -MinIndent $MapIndent
+                }
+                else {
+                    $map[$kv.Key] = $null
+                }
+            }
+            else {
+                $map[$kv.Key] = $null
+            }
+            continue
+        }
+
+        $map[$kv.Key] = ConvertFrom-YamlScalar -Text $kv.RawValue
+    }
+
+    return $map
+}

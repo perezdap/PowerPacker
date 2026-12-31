@@ -29,10 +29,70 @@ function New-PowerPackerPackage {
         [ValidateSet('user', 'machine')]
         [string]$Scope,
 
+        [string]$ManifestPath,
+
+        [string]$WingetPkgsPath,
+
         [switch]$SkipInstallerDownload,
 
         [switch]$Force
     )
+
+    function Get-MetadataOptionalProperty {
+        param([AllowNull()]$Object, [string]$PropertyName)
+        if ($null -eq $Object) { return $null }
+        $prop = $Object.PSObject.Properties[$PropertyName]
+        if ($null -ne $prop) { return $prop.Value }
+        return $null
+    }
+
+    function Add-StructuredInstallerFields {
+        param(
+            [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Target,
+            [Parameter(Mandatory = $true)]$SourceMetadata
+        )
+
+        $metadataSource = Get-MetadataOptionalProperty -Object $SourceMetadata -PropertyName 'MetadataSource'
+        if ($metadataSource) { $Target['MetadataSource'] = $metadataSource }
+
+        $installerLocale = Get-MetadataOptionalProperty -Object $SourceMetadata -PropertyName 'InstallerLocale'
+        if ($installerLocale) { $Target['InstallerLocale'] = $installerLocale }
+
+        $releaseDate = Get-MetadataOptionalProperty -Object $SourceMetadata -PropertyName 'ReleaseDate'
+        if ($releaseDate) { $Target['ReleaseDate'] = $releaseDate }
+
+        foreach ($propName in @(
+                'InstallerSwitches',
+                'SilentSwitch',
+                'CustomSwitch',
+                'ProductCode',
+                'UpgradeCode',
+                'ArpDisplayName',
+                'ArpDisplayVersion',
+                'PackageFamilyName',
+                'NestedInstallerType',
+                'NestedInstallerRelativePath',
+                'UpgradeBehavior',
+                'ElevationRequirement'
+            )) {
+            $value = Get-MetadataOptionalProperty -Object $SourceMetadata -PropertyName $propName
+            if ($null -ne $value -and (-not ($value -is [string]) -or -not [string]::IsNullOrWhiteSpace($value))) {
+                $Target[$propName] = $value
+            }
+        }
+
+        foreach ($arrayProp in @(
+                'InstallerSuccessCodes',
+                'ExpectedReturnCodes',
+                'AppsAndFeaturesEntries',
+                'PackageDependencies'
+            )) {
+            $arr = @(Get-MetadataOptionalProperty -Object $SourceMetadata -PropertyName $arrayProp | Where-Object { $null -ne $_ })
+            if ($arr.Count -gt 0) {
+                $Target[$arrayProp] = $arr
+            }
+        }
+    }
 
     $definition = Parse-PackageMd -Path $DefinitionPath
     if (-not $definition.winget_id) {
@@ -127,6 +187,12 @@ function New-PowerPackerPackage {
             if ($Scope) {
                 $wingetMetadataParams.Scope = $Scope
             }
+            if ($ManifestPath) {
+                $wingetMetadataParams.ManifestPath = $ManifestPath
+            }
+            if ($WingetPkgsPath) {
+                $wingetMetadataParams.WingetPkgsPath = $WingetPkgsPath
+            }
 
             if ($architecturePolicy -in @('auto', 'native')) {
                 $resolvedArchitectures = Resolve-WingetArchitectures @wingetMetadataParams
@@ -166,12 +232,29 @@ function New-PowerPackerPackage {
 
         if (-not $SkipInstallerDownload) {
             $filesDirectory = Join-Path $artifactDirectory 'Files'
+            $wroteManifestFiles = $false
 
             foreach ($job in $wingetArchitectureJobs) {
                 $jobMetadata = $job.Metadata
                 $archSupportLabel = $job.WingetArchitecture
+                $jobMetadataSource = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'MetadataSource'
 
-                Set-Content -LiteralPath (Join-Path $powerPackerSupportDirectory "winget-show-$archSupportLabel.txt") -Value $jobMetadata.RawOutput
+                if ($jobMetadataSource -eq 'winget-manifest') {
+                    if (-not $wroteManifestFiles) {
+                        $rawInstallerYaml = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'RawInstallerYaml'
+                        if ($rawInstallerYaml) {
+                            Set-Content -LiteralPath (Join-Path $powerPackerSupportDirectory 'winget-manifest.installer.yaml') -Value $rawInstallerYaml
+                        }
+                        $rawLocaleYaml = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'RawLocaleYaml'
+                        if ($rawLocaleYaml) {
+                            Set-Content -LiteralPath (Join-Path $powerPackerSupportDirectory 'winget-manifest.locale.yaml') -Value $rawLocaleYaml
+                        }
+                        $wroteManifestFiles = $true
+                    }
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace([string]$jobMetadata.RawOutput)) {
+                    Set-Content -LiteralPath (Join-Path $powerPackerSupportDirectory "winget-show-$archSupportLabel.txt") -Value $jobMetadata.RawOutput
+                }
 
                 if ([string]::IsNullOrWhiteSpace($jobMetadata.InstallerSha256)) {
                     throw "winget metadata for '$($definition.winget_id)' ($archSupportLabel) is missing Installer SHA256; cannot verify downloaded payloads."
@@ -185,17 +268,35 @@ function New-PowerPackerPackage {
                 if ($WingetVersion) {
                     $installerDownloadParams.Version = $WingetVersion
                 }
+                elseif (($ManifestPath -or $WingetPkgsPath) -and -not [string]::IsNullOrWhiteSpace([string]$jobMetadata.Version)) {
+                    $installerDownloadParams.Version = $jobMetadata.Version
+                }
                 if ($WingetSource) {
                     $installerDownloadParams.Source = $WingetSource
                 }
+
+                $hasMultipleArchEntries = [bool](Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'HasMultipleArchEntries')
+
                 if ($InstallerType) {
                     $installerDownloadParams.InstallerType = $InstallerType
                 }
+                elseif ($jobMetadataSource -eq 'winget-manifest' -and $hasMultipleArchEntries -and -not [string]::IsNullOrWhiteSpace([string]$jobMetadata.InstallerType)) {
+                    $installerDownloadParams.InstallerType = $jobMetadata.InstallerType
+                }
+
                 if ($Locale) {
                     $installerDownloadParams.Locale = $Locale
                 }
+                elseif ($jobMetadataSource -eq 'winget-manifest' -and $hasMultipleArchEntries -and -not [string]::IsNullOrWhiteSpace([string]$jobMetadata.InstallerLocale)) {
+                    $installerDownloadParams.Locale = $jobMetadata.InstallerLocale
+                }
+
+                $resolvedScope = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope'
                 if ($Scope) {
                     $installerDownloadParams.Scope = $Scope
+                }
+                elseif ($jobMetadataSource -eq 'winget-manifest' -and $hasMultipleArchEntries -and $resolvedScope -in @('user', 'machine')) {
+                    $installerDownloadParams.Scope = $resolvedScope
                 }
 
                 $installerDownloadParams.Architecture = $job.WingetArchitecture
@@ -204,6 +305,32 @@ function New-PowerPackerPackage {
                 $jobDownload = Save-WingetPackageInstaller @installerDownloadParams
                 $lastRawDownloadOutput = $jobDownload.RawOutput
                 Set-Content -LiteralPath (Join-Path $powerPackerSupportDirectory "winget-download-$archSupportLabel.txt") -Value $jobDownload.RawOutput
+
+                # Enrich fallback winget-show metadata from the merged YAML manifest saved by winget download
+                if ($jobMetadataSource -ne 'winget-manifest' -and
+                    $jobDownload.ManifestFiles -and $jobDownload.ManifestFiles.Count -gt 0 -and
+                    (Get-Command -Name 'ConvertFrom-WingetManifest' -ErrorAction SilentlyContinue) -and
+                    (Get-Command -Name 'Select-WingetManifestInstaller' -ErrorAction SilentlyContinue)) {
+                    try {
+                        $downloadedManifest = ConvertFrom-WingetManifest -InstallerYamlPath $jobDownload.ManifestFiles[0]
+                        $enrichParams = @{
+                            Manifest     = $downloadedManifest
+                            RequestedId  = $definition.winget_id
+                            Architecture = $job.WingetArchitecture
+                        }
+                        if ($Scope) { $enrichParams.Scope = $Scope }
+                        if ($InstallerType) { $enrichParams.InstallerType = $InstallerType }
+                        if ($Locale) { $enrichParams.Locale = $Locale }
+                        $enriched = Select-WingetManifestInstaller @enrichParams
+                        if ($null -ne $enriched) {
+                            $jobMetadata = $enriched
+                            $job.Metadata = $enriched
+                        }
+                    }
+                    catch {
+                        Write-Verbose "Unable to enrich metadata from downloaded manifest '$($jobDownload.ManifestFiles[0])': $($_.Exception.Message)"
+                    }
+                }
 
                 $primaryInstallerPath = $jobDownload.InstallerFiles | Select-Object -First 1
                 if ([string]::IsNullOrWhiteSpace([string]$primaryInstallerPath)) {
@@ -217,15 +344,18 @@ function New-PowerPackerPackage {
                 }
                 $relativeInstallerPath = $installerFullPath.Substring($artifactRootFull.Length + 1)
 
+                $effectiveScope = if ($Scope) { $Scope } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope' }
                 $null = $availableArchitectures.Add($job.CanonicalLabel)
                 $installerFilesByArchitecture[$job.CanonicalLabel] = $relativeInstallerPath
-                $installerMetadataByArchitecture[$job.CanonicalLabel] = [ordered]@{
-                    InstallerUrl     = $jobMetadata.InstallerUrl
-                    InstallerSha256  = $jobMetadata.InstallerSha256
-                    InstallerType    = $jobMetadata.InstallerType
-                    ResolvedVersion  = $jobMetadata.Version
-                    Scope            = $Scope
+                $archMeta = [ordered]@{
+                    InstallerUrl    = $jobMetadata.InstallerUrl
+                    InstallerSha256 = $jobMetadata.InstallerSha256
+                    InstallerType   = $jobMetadata.InstallerType
+                    ResolvedVersion = $jobMetadata.Version
+                    Scope           = $effectiveScope
                 }
+                Add-StructuredInstallerFields -Target $archMeta -SourceMetadata $jobMetadata
+                $installerMetadataByArchitecture[$job.CanonicalLabel] = $archMeta
 
                 foreach ($path in $jobDownload.InstallerFiles) {
                     if (-not $aggregatedInstallerFiles.Contains($path)) {
@@ -296,12 +426,13 @@ function New-PowerPackerPackage {
                 }
             }
             else {
-                [ordered]@{
+                $primaryInstallerSummary = [ordered]@{
                     Downloaded       = $true
                     WingetId         = $wingetMetadata.ResolvedId
                     RequestedId      = $definition.winget_id
                     RequestedVersion = $WingetVersion
                     RequestedScope   = $Scope
+                    ResolvedScope    = if ($Scope) { $Scope } else { Get-MetadataOptionalProperty -Object $wingetMetadata -PropertyName 'Scope' }
                     ResolvedVersion  = $wingetMetadata.Version
                     InstallerType    = $wingetMetadata.InstallerType
                     InstallerUrl     = $wingetMetadata.InstallerUrl
@@ -309,6 +440,8 @@ function New-PowerPackerPackage {
                     InstallerFiles   = @($installerDownload.InstallerFiles)
                     ManifestFiles    = @($installerDownload.ManifestFiles)
                 }
+                Add-StructuredInstallerFields -Target $primaryInstallerSummary -SourceMetadata $wingetMetadata
+                $primaryInstallerSummary
             }
         }
 

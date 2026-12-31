@@ -1,0 +1,200 @@
+Describe "ConvertFrom-WingetManifest and helpers" {
+    BeforeAll {
+        . "$PSScriptRoot/../Private/ConvertFrom-SimpleYaml.ps1"
+        . "$PSScriptRoot/../Private/Compare-WingetVersion.ps1"
+        . "$PSScriptRoot/../Private/Resolve-WingetInstallerNormalization.ps1"
+        . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
+    }
+
+    It "Should parse multi-file manifests with root inheritance and per-entry overrides" {
+        $installerYaml = @"
+# yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: Contoso.App
+PackageVersion: 2.10
+InstallerType: inno
+Scope: machine
+InstallerLocale: en-US
+ReleaseDate: 2026-04-07
+InstallerSwitches:
+  Silent: /VERYSILENT /NORESTART
+  Custom: /MERGETASKS=!runcode
+InstallerSuccessCodes:
+- 3010
+- 1641
+ExpectedReturnCodes:
+- InstallerReturnCode: 1602
+  ReturnResponse: cancelledByUser
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+    MinimumVersion: 14.38.33135.0
+Installers:
+- Architecture: x64
+  InstallerUrl: https://downloads.contoso.test/app-2.10-x64.exe
+  InstallerSha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  AppsAndFeaturesEntries:
+  - DisplayName: Contoso App (x64)
+    DisplayVersion: 2.10.0.1
+    ProductCode: ContosoApp_is1
+    UpgradeCode: "{11111111-2222-3333-4444-555555555555}"
+- Architecture: x64
+  Scope: user
+  InstallerUrl: https://downloads.contoso.test/app-2.10-user-x64.exe
+  InstallerSha256: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+  InstallerSwitches:
+    Silent: /CURRENTUSER /VERYSILENT
+  AppsAndFeaturesEntries:
+  - DisplayName: Contoso App (User)
+    ProductCode: ContosoAppUser_is1
+- Architecture: arm64
+  InstallerUrl: https://downloads.contoso.test/app-2.10-arm64.exe
+  InstallerSha256: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+"@
+
+        $localeYaml = @"
+PackageIdentifier: Contoso.App
+PackageVersion: 2.10
+PackageLocale: en-US
+Publisher: Contoso Corp
+PackageName: Contoso App
+Moniker: contoso
+Description: |-
+  Line one of description.
+  Line two with: colon.
+"@
+
+        $versionYaml = @"
+PackageIdentifier: Contoso.App
+PackageVersion: 2.10
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0
+"@
+
+        foreach ($forceBuiltIn in @($false, $true)) {
+            $result = ConvertFrom-WingetManifest `
+                -InstallerYaml $installerYaml `
+                -LocaleYaml $localeYaml `
+                -VersionYaml $versionYaml `
+                -ForceBuiltInYamlParser:$forceBuiltIn
+
+            $result.PackageIdentifier | Should -Be 'Contoso.App'
+            $result.PackageVersion | Should -Be '2.10'
+            $result.PackageName | Should -Be 'Contoso App'
+            $result.Publisher | Should -Be 'Contoso Corp'
+            $result.Moniker | Should -Be 'contoso'
+            $result.DefaultLocale | Should -Be 'en-US'
+            $result.ReleaseDate | Should -Be '2026-04-07'
+            $result.Installers.Count | Should -Be 3
+
+            $x64Machine = $result.Installers[0]
+            $x64Machine.Architecture | Should -Be 'x64'
+            $x64Machine.CanonicalArchitecture | Should -Be 'X64'
+            $x64Machine.Scope | Should -Be 'machine'
+            $x64Machine.InstallerType | Should -Be 'inno'
+            $x64Machine.InstallerSha256 | Should -Be 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+            $x64Machine.SilentSwitch | Should -Be '/VERYSILENT /NORESTART'
+            $x64Machine.CustomSwitch | Should -Be '/MERGETASKS=!runcode'
+            $x64Machine.InstallerSuccessCodes | Should -Be @(3010, 1641)
+            $x64Machine.ExpectedReturnCodes.Count | Should -Be 1
+            $x64Machine.ExpectedReturnCodes[0].InstallerReturnCode | Should -Be 1602
+            $x64Machine.ExpectedReturnCodes[0].ReturnResponse | Should -Be 'cancelledByUser'
+            $x64Machine.ProductCode | Should -Be 'ContosoApp_is1'
+            $x64Machine.UpgradeCode | Should -Be '{11111111-2222-3333-4444-555555555555}'
+            $x64Machine.ArpDisplayName | Should -Be 'Contoso App (x64)'
+            $x64Machine.ArpDisplayVersion | Should -Be '2.10.0.1'
+            $x64Machine.PackageDependencies.Count | Should -Be 1
+            $x64Machine.PackageDependencies[0].PackageIdentifier | Should -Be 'Microsoft.VCRedist.2015+.x64'
+            $x64Machine.PackageDependencies[0].MinimumVersion | Should -Be '14.38.33135.0'
+
+            $x64User = $result.Installers[1]
+            $x64User.Scope | Should -Be 'user'
+            $x64User.SilentSwitch | Should -Be '/CURRENTUSER /VERYSILENT'
+            $x64User.CustomSwitch | Should -Be '/MERGETASKS=!runcode'
+            $x64User.ProductCode | Should -Be 'ContosoAppUser_is1'
+            $x64User.ArpDisplayName | Should -Be 'Contoso App (User)'
+
+            $arm64Machine = $result.Installers[2]
+            $arm64Machine.Architecture | Should -Be 'arm64'
+            $arm64Machine.CanonicalArchitecture | Should -Be 'ARM64'
+            $arm64Machine.Scope | Should -Be 'machine'
+            $arm64Machine.SilentSwitch | Should -Be '/VERYSILENT /NORESTART'
+        }
+    }
+
+    It "Should parse ZIP nested installer metadata and MSIX PackageFamilyName" {
+        $zipYaml = @"
+PackageIdentifier: Contoso.ZipTool
+PackageVersion: 1.0.0
+PackageName: Contoso Zip Tool
+Publisher: Contoso
+InstallerType: zip
+NestedInstallerType: msi
+NestedInstallerFiles:
+- RelativeFilePath: Setup/ContosoTool.msi
+Installers:
+- Architecture: x64
+  InstallerUrl: https://downloads.contoso.test/tool.zip
+  InstallerSha256: 1111111111111111111111111111111111111111111111111111111111111111
+"@
+
+        $msixYaml = @"
+PackageIdentifier: Contoso.StoreApp
+PackageVersion: 3.4.5
+PackageName: Contoso Store App
+Publisher: Contoso
+PackageFamilyName: Contoso.StoreApp_8wekyb3d8bbwe
+Installers:
+- Architecture: x64
+  InstallerUrl: https://downloads.contoso.test/StoreApp.msixbundle
+  InstallerSha256: 2222222222222222222222222222222222222222222222222222222222222222
+"@
+
+        $zipResult = ConvertFrom-WingetManifest -InstallerYaml $zipYaml -ForceBuiltInYamlParser
+        $zipResult.Installers[0].InstallerType | Should -Be 'zip'
+        $zipResult.Installers[0].NestedInstallerType | Should -Be 'msi'
+        $zipResult.Installers[0].NestedInstallerRelativePath | Should -Be 'Setup/ContosoTool.msi'
+
+        $msixResult = ConvertFrom-WingetManifest -InstallerYaml $msixYaml -ForceBuiltInYamlParser
+        $msixResult.Installers[0].InstallerType | Should -Be 'msix'
+        $msixResult.Installers[0].PackageFamilyName | Should -Be 'Contoso.StoreApp_8wekyb3d8bbwe'
+    }
+
+    It "Should handle flow sequences and inline comments in the built-in YAML parser" {
+        $yaml = @"
+PackageIdentifier: Contoso.Flow # inline comment
+PackageVersion: "1.10"
+InstallerSuccessCodes: [0, 3010]
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://downloads.contoso.test/setup.msi # trailing comment
+    InstallerSha256: 3333333333333333333333333333333333333333333333333333333333333333
+"@
+
+        $result = ConvertFrom-WingetManifest -InstallerYaml $yaml -ForceBuiltInYamlParser
+        $result.PackageIdentifier | Should -Be 'Contoso.Flow'
+        $result.PackageVersion | Should -Be '1.10'
+        $result.Installers[0].InstallerType | Should -Be 'msi'
+        $result.Installers[0].InstallerUrl | Should -Be 'https://downloads.contoso.test/setup.msi'
+        $result.Installers[0].InstallerSuccessCodes | Should -Be @(0, 3010)
+    }
+
+    It "Should order WinGet versions deterministically" {
+        (Compare-WingetVersionSelection -A '2.0.0' -B '2.0.0-rc1') | Should -Be 1
+        (Compare-WingetVersionSelection -A '2.1.0' -B 'v2.0.9') | Should -Be 1
+        (Compare-WingetVersionSelection -A '1.0.0' -B '1.0') | Should -Be 1
+        (Compare-WingetVersionSelection -A '8.0.504' -B '8u472') | Should -Be 1
+        (Compare-WingetVersionSelection -A '10.0' -B '2.0') | Should -Be 1
+    }
+
+    It "Should validate silent switch plausibility against installer type and architecture" {
+        $badMsiExec = Test-WingetSilentSwitchPlausible -Switch 'msiexec /i setup.msi /qn' -InstallerUrl 'https://example.test/setup.exe' -InstallerType 'exe'
+        $badMsiExec.Plausible | Should -Be $false
+
+        $badArch = Test-WingetSilentSwitchPlausible -Switch 'app-x64.exe /S' -InstallerUrl 'https://example.test/app-arm64.exe' -InstallerType 'exe' -Architecture 'arm64'
+        $badArch.Plausible | Should -Be $false
+
+        $goodInno = Test-WingetSilentSwitchPlausible -Switch '/VERYSILENT /NORESTART' -InstallerUrl 'https://example.test/setup-x64.exe' -InstallerType 'inno' -Architecture 'x64'
+        $goodInno.Plausible | Should -Be $true
+    }
+}

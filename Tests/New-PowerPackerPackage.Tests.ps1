@@ -1,6 +1,13 @@
 Describe "New-PowerPackerPackage" {
     BeforeAll {
         . "$PSScriptRoot/../Private/Parse-PackageMd.ps1"
+        . "$PSScriptRoot/../Private/ConvertFrom-SimpleYaml.ps1"
+        . "$PSScriptRoot/../Private/Compare-WingetVersion.ps1"
+        . "$PSScriptRoot/../Private/Resolve-WingetInstallerNormalization.ps1"
+        . "$PSScriptRoot/../Private/ConvertFrom-WingetManifest.ps1"
+        . "$PSScriptRoot/../Private/Select-WingetManifestInstaller.ps1"
+        . "$PSScriptRoot/../Private/Invoke-WingetManifestGitHubApi.ps1"
+        . "$PSScriptRoot/../Public/Get-WingetManifest.ps1"
         . "$PSScriptRoot/../Private/ConvertFrom-WingetShowOutput.ps1"
         . "$PSScriptRoot/../Private/Assert-InstallerSha256.ps1"
         . "$PSScriptRoot/../Private/Get-PSADTTemplateAsset.ps1"
@@ -63,6 +70,121 @@ Detect installation.
             $metadata.AvailableArchitectures.Count | Should -Be 0
             $metadata.Installer.Downloaded | Should -Be $false
             $metadata.Package.winget_id | Should -Be "Golang.Go"
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) {
+                Remove-Item -LiteralPath $root -Recurse -Force
+            }
+        }
+    }
+
+    It "Should enrich artifact-metadata.json from structured WinGet manifests" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $templateRoot = Join-Path $root 'template'
+        $artifactRoot = Join-Path $root 'artifacts'
+        $manifestDir = Join-Path $root 'manifest'
+        $definitionPath = Join-Path $root 'contoso-app.md'
+        $scriptPath = Join-Path $root 'generated-script.ps1'
+        $zipPath = Join-Path $root 'PSAppDeployToolkit_Template_v4.zip'
+
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $templateRoot 'Files'), (Join-Path $templateRoot 'SupportFiles'), $manifestDir | Out-Null
+            Set-Content -LiteralPath (Join-Path $templateRoot 'Invoke-AppDeployToolkit.ps1') -Value "Write-Host 'template'"
+            Compress-Archive -Path (Join-Path $templateRoot '*') -DestinationPath $zipPath -Force
+
+            Set-Content -LiteralPath $definitionPath -Value @"
+---
+winget_id: Contoso.App
+name: Contoso App
+architecture: auto
+---
+
+# Install
+Install silently.
+"@
+            Set-Content -LiteralPath $scriptPath -Value "Write-Host 'generated'"
+
+            $shaX64 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+            $shaArm64 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+
+            Set-Content -LiteralPath (Join-Path $manifestDir 'Contoso.App.installer.yaml') -Value @"
+PackageIdentifier: Contoso.App
+PackageVersion: 3.1.0
+InstallerType: inno
+InstallerSwitches:
+  Silent: /VERYSILENT /NORESTART
+  Custom: /SUPPRESSMSGBOXES
+InstallerSuccessCodes:
+- 3010
+ExpectedReturnCodes:
+- InstallerReturnCode: 1602
+  ReturnResponse: cancelledByUser
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/app-3.1.0-x64.exe
+  InstallerSha256: $shaX64
+  AppsAndFeaturesEntries:
+  - DisplayName: Contoso App x64
+    DisplayVersion: 3.1.0.0
+    ProductCode: ContosoApp_is1
+    UpgradeCode: "{11111111-2222-3333-4444-555555555555}"
+- Architecture: arm64
+  Scope: machine
+  InstallerUrl: https://contoso.test/app-3.1.0-arm64.exe
+  InstallerSha256: $shaArm64
+"@
+            Set-Content -LiteralPath (Join-Path $manifestDir 'Contoso.App.locale.en-US.yaml') -Value @"
+PackageIdentifier: Contoso.App
+PackageVersion: 3.1.0
+PackageLocale: en-US
+Publisher: Contoso
+PackageName: Contoso App
+"@
+
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $fileName = "Contoso_App_3.1.0_$Architecture.exe"
+                $destPath = Join-Path $Directory $fileName
+                Set-Content -LiteralPath $destPath -Value "payload-$Architecture"
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @()
+                    RawOutput         = "mock download $Architecture"
+                }
+            }
+
+            $result = New-PowerPackerPackage `
+                -DefinitionPath $definitionPath `
+                -DeployScriptPath $scriptPath `
+                -OutputDirectory $artifactRoot `
+                -PsadtTemplateZipPath $zipPath `
+                -Scope 'machine' `
+                -ManifestPath $manifestDir `
+                -Force
+
+            Test-Path -LiteralPath (Join-Path $result.ArtifactDirectory 'SupportFiles\PowerPacker\winget-manifest.installer.yaml') | Should -Be $true
+            Test-Path -LiteralPath (Join-Path $result.ArtifactDirectory 'SupportFiles\PowerPacker\winget-manifest.locale.yaml') | Should -Be $true
+
+            $metadata = Get-Content -LiteralPath $result.MetadataPath -Raw | ConvertFrom-Json
+            $metadata.AvailableArchitectures | Should -Be @('X64', 'ARM64')
+            $metadata.InstallerMetadataByArchitecture.X64.MetadataSource | Should -Be 'winget-manifest'
+            $metadata.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/VERYSILENT /NORESTART'
+            $metadata.InstallerMetadataByArchitecture.X64.CustomSwitch | Should -Be '/SUPPRESSMSGBOXES'
+            $metadata.InstallerMetadataByArchitecture.X64.ProductCode | Should -Be 'ContosoApp_is1'
+            $metadata.InstallerMetadataByArchitecture.X64.UpgradeCode | Should -Be '{11111111-2222-3333-4444-555555555555}'
+            $metadata.InstallerMetadataByArchitecture.X64.ArpDisplayName | Should -Be 'Contoso App x64'
+            $metadata.InstallerMetadataByArchitecture.X64.InstallerSuccessCodes | Should -Be @(3010)
+            $metadata.InstallerMetadataByArchitecture.X64.ExpectedReturnCodes[0].InstallerReturnCode | Should -Be 1602
+            $metadata.InstallerMetadataByArchitecture.X64.PackageDependencies[0].PackageIdentifier | Should -Be 'Microsoft.VCRedist.2015+.x64'
+            $metadata.Installer.SilentSwitch | Should -Be '/VERYSILENT /NORESTART'
+            $metadata.Installer.ProductCode | Should -Be 'ContosoApp_is1'
         }
         finally {
             if (Test-Path -LiteralPath $root) {
