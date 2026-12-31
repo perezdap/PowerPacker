@@ -3,34 +3,35 @@ function Protect-YamlFlowVersionScalars {
         [Parameter(Mandatory = $true)]
         [AllowEmptyString()]
         [string]$Line,
-        [Parameter(Mandatory = $true)][string[]]$VersionKeys
+        [Parameter(Mandatory = $true)][string[]]$VersionKeys,
+        [Parameter(Mandatory = $true)]$FlowState
     )
 
-    if ([string]::IsNullOrEmpty($Line) -or -not $Line.Contains('{')) {
+    if ([string]::IsNullOrEmpty($Line)) {
+        return $Line
+    }
+
+    if ($FlowState.BraceDepth -eq 0 -and -not $FlowState.InSingle -and -not $FlowState.InDouble -and -not $Line.Contains('{')) {
         return $Line
     }
 
     $sb = [System.Text.StringBuilder]::new($Line.Length + 16)
-    $inSingle = $false
-    $inDouble = $false
-    $escaped = $false
-    $braceDepth = 0
-    $expectFlowKey = $false
+    $keyGroup = ($VersionKeys -join '|')
     $i = 0
 
     while ($i -lt $Line.Length) {
         $ch = $Line[$i]
 
-        if ($inDouble) {
+        if ($FlowState.InDouble) {
             [void]$sb.Append($ch)
-            if ($escaped) { $escaped = $false }
-            elseif ($ch -eq '\') { $escaped = $true }
-            elseif ($ch -eq '"') { $inDouble = $false }
+            if ($FlowState.Escaped) { $FlowState.Escaped = $false }
+            elseif ($ch -eq '\') { $FlowState.Escaped = $true }
+            elseif ($ch -eq '"') { $FlowState.InDouble = $false }
             $i++
             continue
         }
 
-        if ($inSingle) {
+        if ($FlowState.InSingle) {
             [void]$sb.Append($ch)
             if ($ch -eq "'") {
                 if ($i + 1 -lt $Line.Length -and $Line[$i + 1] -eq "'") {
@@ -38,7 +39,7 @@ function Protect-YamlFlowVersionScalars {
                     $i += 2
                     continue
                 }
-                $inSingle = $false
+                $FlowState.InSingle = $false
             }
             $i++
             continue
@@ -52,29 +53,29 @@ function Protect-YamlFlowVersionScalars {
         }
 
         if ($ch -eq '{') {
-            $braceDepth++
-            $expectFlowKey = $true
+            $FlowState.BraceDepth++
+            $FlowState.ExpectFlowKey = $true
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
         if ($ch -eq '}') {
-            if ($braceDepth -gt 0) { $braceDepth-- }
-            $expectFlowKey = $false
+            if ($FlowState.BraceDepth -gt 0) { $FlowState.BraceDepth-- }
+            $FlowState.ExpectFlowKey = $false
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
-        if ($ch -eq ',' -and $braceDepth -gt 0) {
-            $expectFlowKey = $true
+        if ($ch -eq ',' -and $FlowState.BraceDepth -gt 0) {
+            $FlowState.ExpectFlowKey = $true
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
-        if ($expectFlowKey -and $braceDepth -gt 0) {
+        if ($FlowState.ExpectFlowKey -and $FlowState.BraceDepth -gt 0) {
             if ([char]::IsWhiteSpace($ch)) {
                 [void]$sb.Append($ch)
                 $i++
@@ -82,10 +83,9 @@ function Protect-YamlFlowVersionScalars {
             }
 
             $rest = $Line.Substring($i)
-            $keyGroup = ($VersionKeys -join '|')
             $flowMatch = [regex]::Match(
                 $rest,
-                "^(?i)((?:`"(?:$keyGroup)`"|'(?:$keyGroup)'|(?:$keyGroup))\s*:\s+)([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}))"
+                "^(?i)((?:`"(?:$keyGroup)`"|'(?:$keyGroup)'|(?:$keyGroup))\s*:\s+)([0-9][0-9A-Za-z._+-]*)(?=\s*(?:,|\}|#|$))"
             )
             if ($flowMatch.Success) {
                 [void]$sb.Append($flowMatch.Groups[1].Value)
@@ -93,22 +93,22 @@ function Protect-YamlFlowVersionScalars {
                 [void]$sb.Append($flowMatch.Groups[2].Value)
                 [void]$sb.Append('"')
                 $i += $flowMatch.Length
-                $expectFlowKey = $false
+                $FlowState.ExpectFlowKey = $false
                 continue
             }
 
-            $expectFlowKey = $false
+            $FlowState.ExpectFlowKey = $false
         }
 
         if ($ch -eq '"') {
-            $inDouble = $true
+            $FlowState.InDouble = $true
             [void]$sb.Append($ch)
             $i++
             continue
         }
 
         if ($ch -eq "'") {
-            $inSingle = $true
+            $FlowState.InSingle = $true
             [void]$sb.Append($ch)
             $i++
             continue
@@ -132,6 +132,13 @@ function Protect-YamlVersionScalars {
     $out = [System.Collections.Generic.List[string]]::new($lines.Count)
     $inBlockScalar = $false
     $blockParentIndent = -1
+    $flowState = [pscustomobject]@{
+        BraceDepth    = 0
+        ExpectFlowKey = $false
+        InSingle      = $false
+        InDouble      = $false
+        Escaped       = $false
+    }
 
     foreach ($line in $lines) {
         if ($inBlockScalar) {
@@ -147,6 +154,11 @@ function Protect-YamlVersionScalars {
             }
             $inBlockScalar = $false
             $blockParentIndent = -1
+        }
+
+        if ($flowState.BraceDepth -gt 0 -or $flowState.InSingle -or $flowState.InDouble) {
+            $out.Add((Protect-YamlFlowVersionScalars -Line $line -VersionKeys $versionKeys -FlowState $flowState))
+            continue
         }
 
         $trimmed = $line.TrimStart()
@@ -170,7 +182,7 @@ function Protect-YamlVersionScalars {
             continue
         }
 
-        $out.Add((Protect-YamlFlowVersionScalars -Line $line -VersionKeys $versionKeys))
+        $out.Add((Protect-YamlFlowVersionScalars -Line $line -VersionKeys $versionKeys -FlowState $flowState))
     }
 
     return ($out -join "`n")

@@ -368,5 +368,33 @@ Installers:
             $rawMap = ConvertFrom-SimpleYaml -Yaml $yaml -ForceBuiltIn:$forceBuiltIn
             $rawMap['Description'] | Should -Be 'PackageVersion: 2.0, stable'
         }
+
+        $multilineFlowYaml = @"
+{ PackageIdentifier: Contoso.MultilineFlow,
+  PackageVersion: 2.0,
+  InstallerType: exe,
+  Dependencies: {
+    PackageDependencies: [
+      { PackageIdentifier: Microsoft.DotNet.Runtime.8,
+        MinimumVersion: 8.0 }
+    ]
+  },
+  Installers: [
+    { Architecture: x64,
+      InstallerUrl: https://downloads.contoso.test/flow-2.0.exe,
+      InstallerSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+      AppsAndFeaturesEntries: [
+        { DisplayName: Contoso MultilineFlow,
+          DisplayVersion: 2.0 }
+      ] }
+  ] }
+"@
+
+        foreach ($forceBuiltIn in @($false, $true)) {
+            $parsedFlow = ConvertFrom-WingetManifest -InstallerYaml $multilineFlowYaml -ForceBuiltInYamlParser:$forceBuiltIn
+            $parsedFlow.PackageVersion | Should -Be '2.0'
+            $parsedFlow.Installers[0].ArpDisplayVersion | Should -Be '2.0'
+            $parsedFlow.Installers[0].PackageDependencies[0].MinimumVersion | Should -Be '8.0'
+        }
     }
 }
