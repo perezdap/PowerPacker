@@ -74,7 +74,13 @@ function ConvertFrom-SimpleYamlFallback {
         Pos      = 0
     }
 
-    return Read-SimpleYamlNode -State $state -MinIndent 0
+    $result = Read-SimpleYamlNode -State $state -MinIndent 0
+    if ($state.Pos -lt $state.Entries.Count) {
+        $unparsed = $state.Entries[$state.Pos]
+        throw "Built-in YAML parser could not parse line $($unparsed.LineNo + 1): '$($unparsed.Content)'."
+    }
+
+    return $result
 }
 
 function Remove-YamlInlineComment {
@@ -151,9 +157,19 @@ function Split-YamlKeyValue {
         }
     }
 
+    $trimmedStart = $Text.TrimStart()
+    if ($trimmedStart.StartsWith('{') -or $trimmedStart.StartsWith('[')) {
+        return [pscustomobject]@{
+            IsKeyValue = $false
+            Key        = $null
+            RawValue   = $null
+        }
+    }
+
     $inSingle = $false
     $inDouble = $false
     $escaped = $false
+    $depth = 0
 
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $ch = $Text[$i]
@@ -172,8 +188,10 @@ function Split-YamlKeyValue {
         }
         if ($ch -eq "'") { $inSingle = $true; continue }
         if ($ch -eq '"') { $inDouble = $true; continue }
+        if ($ch -in @('[', '{')) { $depth++; continue }
+        if ($ch -in @(']', '}')) { if ($depth -gt 0) { $depth-- }; continue }
 
-        if ($ch -eq ':') {
+        if ($ch -eq ':' -and $depth -eq 0) {
             $isBoundary = ($i + 1 -eq $Text.Length) -or [char]::IsWhiteSpace($Text[$i + 1])
             if ($isBoundary) {
                 $rawKey = $Text.Substring(0, $i).Trim()
@@ -405,6 +423,89 @@ function Read-YamlBlockScalar {
     return $text
 }
 
+function Get-YamlFlowNetDepth {
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    $inSingle = $false
+    $inDouble = $false
+    $escaped = $false
+    $depth = 0
+
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        if ($inDouble) {
+            if ($escaped) { $escaped = $false; continue }
+            if ($ch -eq '\') { $escaped = $true; continue }
+            if ($ch -eq '"') { $inDouble = $false }
+            continue
+        }
+        if ($inSingle) {
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Text.Length -and $Text[$i + 1] -eq "'") { $i++; continue }
+                $inSingle = $false
+            }
+            continue
+        }
+        if ($ch -eq "'") { $inSingle = $true; continue }
+        if ($ch -eq '"') { $inDouble = $true; continue }
+        if ($ch -in @('[', '{')) { $depth++; continue }
+        if ($ch -in @(']', '}')) { $depth--; continue }
+    }
+
+    return $depth
+}
+
+function Read-YamlContinuedScalar {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][int]$ParentIndent,
+        [Parameter(Mandatory = $true)][string]$InitialText
+    )
+
+    $combined = (Remove-YamlInlineComment -Text $InitialText).Trim()
+    $isFlow = $combined.StartsWith('{') -or $combined.StartsWith('[')
+
+    if ($isFlow) {
+        $depth = Get-YamlFlowNetDepth -Text $combined
+        while ($depth -gt 0 -and $State.Pos -lt $State.Entries.Count) {
+            $next = $State.Entries[$State.Pos]
+            $part = (Remove-YamlInlineComment -Text $next.Content).Trim()
+            $combined = "$combined $part"
+            $State.Pos++
+            $depth = Get-YamlFlowNetDepth -Text $combined
+        }
+        return ConvertFrom-YamlScalar -Text $combined
+    }
+
+    $isQuoted = $combined.StartsWith('"') -or $combined.StartsWith("'")
+    if ($isQuoted) {
+        $quoteChar = $combined[0]
+        $closed = ($combined.Length -ge 2) -and $combined.EndsWith($quoteChar)
+        while (-not $closed -and $State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].Indent -gt $ParentIndent) {
+            $next = $State.Entries[$State.Pos]
+            $combined = "$combined $($next.Content.Trim())"
+            $State.Pos++
+            $closed = $combined.TrimEnd().EndsWith($quoteChar)
+        }
+        return ConvertFrom-YamlScalar -Text $combined
+    }
+
+    # Plain scalar: fold any continuation lines indented deeper than the parent key
+    while ($State.Pos -lt $State.Entries.Count) {
+        $next = $State.Entries[$State.Pos]
+        if ($next.Indent -le $ParentIndent) {
+            break
+        }
+        $part = (Remove-YamlInlineComment -Text $next.Content).Trim()
+        if (-not [string]::IsNullOrEmpty($part)) {
+            $combined = "$combined $part"
+        }
+        $State.Pos++
+    }
+
+    return ConvertFrom-YamlScalar -Text $combined
+}
+
 function Test-YamlSequenceLine {
     param([Parameter(Mandatory = $true)][string]$Content)
     return ($Content -eq '-') -or $Content.StartsWith('- ')
@@ -426,10 +527,17 @@ function Read-SimpleYamlNode {
     }
 
     if (Test-YamlSequenceLine -Content $first.Content) {
-        return Read-SimpleYamlSequence -State $State -SeqIndent $first.Indent
+        $seq = Read-SimpleYamlSequence -State $State -SeqIndent $first.Indent
+        return , @($seq)
     }
 
-    return Read-SimpleYamlMapping -State $State -MapIndent $first.Indent
+    $kvCheck = Split-YamlKeyValue -Text $first.Content
+    if ($kvCheck.IsKeyValue) {
+        return Read-SimpleYamlMapping -State $State -MapIndent $first.Indent
+    }
+
+    $State.Pos++
+    return Read-YamlContinuedScalar -State $State -ParentIndent ($MinIndent - 1) -InitialText $first.Content
 }
 
 function Read-SimpleYamlSequence {
@@ -484,7 +592,7 @@ function Read-SimpleYamlSequence {
                 }
             }
             else {
-                $itemMap[$kv.Key] = ConvertFrom-YamlScalar -Text $kv.RawValue
+                $itemMap[$kv.Key] = Read-YamlContinuedScalar -State $State -ParentIndent $itemIndent -InitialText $kv.RawValue
             }
 
             if ($State.Pos -lt $State.Entries.Count -and $State.Entries[$State.Pos].Indent -gt $SeqIndent) {
@@ -501,7 +609,7 @@ function Read-SimpleYamlSequence {
             continue
         }
 
-        $items.Add((ConvertFrom-YamlScalar -Text $afterDash))
+        $items.Add((Read-YamlContinuedScalar -State $State -ParentIndent $SeqIndent -InitialText $afterDash))
     }
 
     return , @($items)
@@ -553,7 +661,7 @@ function Read-SimpleYamlMapping {
             continue
         }
 
-        $map[$kv.Key] = ConvertFrom-YamlScalar -Text $kv.RawValue
+        $map[$kv.Key] = Read-YamlContinuedScalar -State $State -ParentIndent $MapIndent -InitialText $kv.RawValue
     }
 
     return $map

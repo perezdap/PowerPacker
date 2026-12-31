@@ -260,15 +260,25 @@ function New-PowerPackerPackage {
                     throw "winget metadata for '$($definition.winget_id)' ($archSupportLabel) is missing Installer SHA256; cannot verify downloaded payloads."
                 }
 
+                $resolvedDownloadId = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'ResolvedId'
+                $effectiveDownloadId = if (-not [string]::IsNullOrWhiteSpace([string]$resolvedDownloadId)) {
+                    [string]$resolvedDownloadId
+                } else {
+                    $definition.winget_id
+                }
+
                 $installerDownloadParams = @{
-                    Id        = $definition.winget_id
+                    Id        = $effectiveDownloadId
                     Name      = $definition.name
                     Directory = $filesDirectory
+                }
+                if (-not [string]::IsNullOrWhiteSpace([string]$resolvedDownloadId)) {
+                    $installerDownloadParams.SkipIdResolution = $true
                 }
                 if ($WingetVersion) {
                     $installerDownloadParams.Version = $WingetVersion
                 }
-                elseif (($ManifestPath -or $WingetPkgsPath) -and -not [string]::IsNullOrWhiteSpace([string]$jobMetadata.Version)) {
+                elseif ($jobMetadataSource -eq 'winget-manifest' -and -not [string]::IsNullOrWhiteSpace([string]$jobMetadata.Version)) {
                     $installerDownloadParams.Version = $jobMetadata.Version
                 }
                 if ($WingetSource) {
@@ -291,12 +301,8 @@ function New-PowerPackerPackage {
                     $installerDownloadParams.Locale = $jobMetadata.InstallerLocale
                 }
 
-                $resolvedScope = Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope'
                 if ($Scope) {
                     $installerDownloadParams.Scope = $Scope
-                }
-                elseif ($jobMetadataSource -eq 'winget-manifest' -and $hasMultipleArchEntries -and $resolvedScope -in @('user', 'machine')) {
-                    $installerDownloadParams.Scope = $resolvedScope
                 }
 
                 $installerDownloadParams.Architecture = $job.WingetArchitecture
@@ -314,20 +320,13 @@ function New-PowerPackerPackage {
                     try {
                         $downloadedManifest = ConvertFrom-WingetManifest -InstallerYamlPath $jobDownload.ManifestFiles[0]
                         $expectedShaLower = ([string]$jobMetadata.InstallerSha256).Trim().ToLowerInvariant()
-                        $expectedUrl = [string]$jobMetadata.InstallerUrl
 
-                        $matchedInstaller = @($downloadedManifest.Installers | Where-Object {
+                        $shaMatchedInstallers = @($downloadedManifest.Installers | Where-Object {
                             -not [string]::IsNullOrWhiteSpace($expectedShaLower) -and
                             ([string]$_.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower
-                        } | Select-Object -First 1)
+                        })
 
-                        if (-not $matchedInstaller -and -not [string]::IsNullOrWhiteSpace($expectedUrl)) {
-                            $matchedInstaller = @($downloadedManifest.Installers | Where-Object {
-                                [string]$_.InstallerUrl -eq $expectedUrl
-                            } | Select-Object -First 1)
-                        }
-
-                        if ($matchedInstaller) {
+                        if ($shaMatchedInstallers.Count -gt 0) {
                             $matchedManifest = [pscustomobject]@{
                                 PackageIdentifier = $downloadedManifest.PackageIdentifier
                                 PackageVersion    = $downloadedManifest.PackageVersion
@@ -336,12 +335,30 @@ function New-PowerPackerPackage {
                                 Moniker           = $downloadedManifest.Moniker
                                 DefaultLocale     = $downloadedManifest.DefaultLocale
                                 ReleaseDate       = $downloadedManifest.ReleaseDate
-                                Installers        = @($matchedInstaller)
+                                Installers        = @($shaMatchedInstallers)
                                 RawInstallerYaml  = $downloadedManifest.RawInstallerYaml
                                 RawLocaleYaml     = $downloadedManifest.RawLocaleYaml
                             }
-                            $enriched = Select-WingetManifestInstaller -Manifest $matchedManifest -RequestedId $definition.winget_id
-                            if ($null -ne $enriched) {
+
+                            $selectParams = @{
+                                Manifest     = $matchedManifest
+                                RequestedId  = $definition.winget_id
+                                Architecture = $job.WingetArchitecture
+                            }
+                            $enrichmentScope = if ($Scope) { $Scope } else { Get-MetadataOptionalProperty -Object $jobMetadata -PropertyName 'Scope' }
+                            if ($enrichmentScope -in @('user', 'machine')) {
+                                $selectParams.Scope = $enrichmentScope
+                            }
+                            if ($InstallerType) {
+                                $selectParams.InstallerType = $InstallerType
+                            }
+                            if ($Locale) {
+                                $selectParams.Locale = $Locale
+                            }
+
+                            $enriched = Select-WingetManifestInstaller @selectParams
+                            if ($null -ne $enriched -and
+                                ([string]$enriched.InstallerSha256).Trim().ToLowerInvariant() -eq $expectedShaLower) {
                                 $jobMetadata = $enriched
                                 $job.Metadata = $enriched
                             }

@@ -292,4 +292,230 @@ Installers:
             }
         }
     }
+
+    It "Should respect scope on shared-SHA256 fallback enrichment and reject conflicting manifest hashes" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $templateRoot = Join-Path $root 'template'
+        $artifactRoot = Join-Path $root 'artifacts'
+        $definitionPath = Join-Path $root 'contoso-shared.md'
+        $scriptPath = Join-Path $root 'generated-script.ps1'
+        $zipPath = Join-Path $root 'PSAppDeployToolkit_Template_v4.zip'
+
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $templateRoot 'Files'), (Join-Path $templateRoot 'SupportFiles') | Out-Null
+            Set-Content -LiteralPath (Join-Path $templateRoot 'Invoke-AppDeployToolkit.ps1') -Value "Write-Host 'template'"
+            Compress-Archive -Path (Join-Path $templateRoot '*') -DestinationPath $zipPath -Force
+
+            Set-Content -LiteralPath $definitionPath -Value @"
+---
+winget_id: Contoso.Shared
+name: Contoso Shared
+architecture: x64
+---
+
+# Install
+Install silently.
+"@
+            Set-Content -LiteralPath $scriptPath -Value "Write-Host 'generated'"
+
+            $verifiedSha = '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef'
+            $script:mode = 'shared-sha'
+
+            Mock Get-WingetPackageMetadata {
+                [pscustomobject]@{
+                    MetadataSource        = 'winget-show'
+                    RawOutput             = 'mock winget show output'
+                    PackageName           = 'Contoso Shared'
+                    WingetId              = 'Contoso.Shared'
+                    RequestedId           = 'Contoso.Shared'
+                    ResolvedId            = 'Contoso.Shared'
+                    Version               = '1.0.0'
+                    Publisher             = 'Contoso'
+                    InstallerType         = 'inno'
+                    InstallerArchitecture = 'x64'
+                    InstallerUrl          = 'https://contoso.test/shared-x64.exe'
+                    InstallerSha256       = '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef'
+                    Scope                 = 'machine'
+                }
+            }
+
+            Mock Save-WingetPackageInstaller {
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'Contoso_Shared_1.0.0_x64.exe'
+                $manifestOut = Join-Path $Directory 'Contoso.Shared.yaml'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+
+                if ($script:mode -eq 'shared-sha') {
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: Contoso.Shared
+PackageVersion: 1.0.0
+PackageName: Contoso Shared
+Publisher: Contoso
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: user
+  InstallerUrl: https://contoso.test/shared-x64.exe
+  InstallerSha256: 1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+  InstallerSwitches:
+    Silent: /WRONGUSER
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/shared-x64.exe
+  InstallerSha256: 1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+  InstallerSwitches:
+    Silent: /VERYSILENT /ALLUSERS
+"@
+                }
+                else {
+                    Set-Content -LiteralPath $manifestOut -Value @"
+PackageIdentifier: Contoso.Shared
+PackageVersion: 1.0.0
+PackageName: Contoso Shared
+Publisher: Contoso
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/shared-x64.exe
+  InstallerSha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+  InstallerSwitches:
+    Silent: /CONFLICTINGHASH
+"@
+                }
+
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @($manifestOut)
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $res1 = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Scope 'machine' -Force
+            $meta1 = Get-Content -LiteralPath $res1.MetadataPath -Raw | ConvertFrom-Json
+            $meta1.InstallerMetadataByArchitecture.X64.SilentSwitch | Should -Be '/VERYSILENT /ALLUSERS'
+            $meta1.InstallerMetadataByArchitecture.X64.InstallerSha256 | Should -Be $verifiedSha
+
+            $script:mode = 'conflicting-sha'
+            $res2 = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Scope 'machine' -Force
+            $meta2 = Get-Content -LiteralPath $res2.MetadataPath -Raw | ConvertFrom-Json
+            $meta2.InstallerMetadataByArchitecture.X64.InstallerSha256 | Should -Be $verifiedSha
+            $meta2.InstallerMetadataByArchitecture.X64.PSObject.Properties['SilentSwitch'] | Should -BeNullOrEmpty
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    It "Should skip Resolve-WingetPackageId during download, pin version from POWERPACKER_WINGET_PKGS_PATH, and omit -Scope when caller omits it" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        $templateRoot = Join-Path $root 'template'
+        $artifactRoot = Join-Path $root 'artifacts'
+        $pkgsRoot = Join-Path $root 'winget-pkgs'
+        $manifestDir = Join-Path $pkgsRoot 'manifests\c\Contoso\EnvApp\4.5.6'
+        $definitionPath = Join-Path $root 'contoso-env.md'
+        $scriptPath = Join-Path $root 'generated-script.ps1'
+        $zipPath = Join-Path $root 'PSAppDeployToolkit_Template_v4.zip'
+        $previousEnv = $env:POWERPACKER_WINGET_PKGS_PATH
+
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $templateRoot 'Files'), (Join-Path $templateRoot 'SupportFiles'), $manifestDir | Out-Null
+            Set-Content -LiteralPath (Join-Path $templateRoot 'Invoke-AppDeployToolkit.ps1') -Value "Write-Host 'template'"
+            Compress-Archive -Path (Join-Path $templateRoot '*') -DestinationPath $zipPath -Force
+
+            Set-Content -LiteralPath $definitionPath -Value @"
+---
+winget_id: contoso.envapp
+name: Contoso EnvApp
+architecture: x64
+---
+
+# Install
+Install silently.
+"@
+            Set-Content -LiteralPath $scriptPath -Value "Write-Host 'generated'"
+            Set-Content -LiteralPath (Join-Path $manifestDir 'Contoso.EnvApp.installer.yaml') -Value @"
+PackageIdentifier: Contoso.EnvApp
+PackageVersion: 4.5.6
+PackageName: Contoso EnvApp
+Publisher: Contoso
+InstallerType: inno
+Installers:
+- Architecture: x64
+  Scope: user
+  InstallerUrl: https://contoso.test/env-user-x64.exe
+  InstallerSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://contoso.test/env-machine-x64.exe
+  InstallerSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+"@
+
+            $env:POWERPACKER_WINGET_PKGS_PATH = $pkgsRoot
+            $script:capturedDownloadCall = $null
+
+            Mock Save-WingetPackageInstaller {
+                $script:capturedDownloadCall = [pscustomobject]@{
+                    Id               = $Id
+                    Version          = $Version
+                    Scope            = $Scope
+                    SkipIdResolution = [bool]$SkipIdResolution
+                }
+                New-Item -ItemType Directory -Force -Path $Directory | Out-Null
+                $destPath = Join-Path $Directory 'Contoso_EnvApp_4.5.6_x64.exe'
+                Set-Content -LiteralPath $destPath -Value 'payload'
+                [pscustomobject]@{
+                    DownloadDirectory = $Directory
+                    RequestedId       = $Id
+                    ResolvedId        = $Id
+                    InstallerFiles    = @($destPath)
+                    ManifestFiles     = @()
+                    RawOutput         = 'mock download'
+                }
+            }
+
+            $null = New-PowerPackerPackage -DefinitionPath $definitionPath -DeployScriptPath $scriptPath -OutputDirectory $artifactRoot -PsadtTemplateZipPath $zipPath -Force
+
+            $script:capturedDownloadCall.Id | Should -Be 'Contoso.EnvApp'
+            $script:capturedDownloadCall.Version | Should -Be '4.5.6'
+            $script:capturedDownloadCall.Scope | Should -BeNullOrEmpty
+            $script:capturedDownloadCall.SkipIdResolution | Should -Be $true
+        }
+        finally {
+            $env:POWERPACKER_WINGET_PKGS_PATH = $previousEnv
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    It "Should skip Resolve-WingetPackageId in Save-WingetPackageInstaller when -SkipIdResolution is set" {
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().Guid)
+        try {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $payload = 'verified-installer-bytes'
+            $tmpFile = Join-Path $root 'seed.bin'
+            Set-Content -LiteralPath $tmpFile -Value $payload -NoNewline
+            $expectedSha = (Get-FileHash -LiteralPath $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            Remove-Item -LiteralPath $tmpFile -Force
+
+            $script:downloadDir = $root
+            $script:payloadText = $payload
+            function Resolve-WingetPackageId { throw 'Resolve-WingetPackageId must not be called when -SkipIdResolution is set.' }
+            function winget {
+                param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+                $global:LASTEXITCODE = 0
+                Set-Content -LiteralPath (Join-Path $script:downloadDir 'App_1.0_x64.exe') -Value $script:payloadText -NoNewline
+                'Downloaded'
+            }
+
+            $res = Save-WingetPackageInstaller -Id 'Contoso.Exact' -Directory $root -Version '1.0' -ExpectedSha256 $expectedSha -SkipIdResolution
+            $res.ResolvedId | Should -Be 'Contoso.Exact'
+            $res.InstallerFiles.Count | Should -Be 1
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }

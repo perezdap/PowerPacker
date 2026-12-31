@@ -123,6 +123,23 @@ function Read-WingetManifestFromDirectory {
     return $parsed
 }
 
+function ConvertFrom-JsonArray {
+    param([Parameter(Mandatory = $true)][string]$Json)
+
+    $parsed = $Json | ConvertFrom-Json
+    if ($null -eq $parsed) {
+        return @()
+    }
+
+    # In Windows PowerShell 5.1, ConvertFrom-Json emits a JSON array as a single pipeline object.
+    # Iterating $parsed directly flattens it identically across WinPS 5.1 and PowerShell 7+.
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $parsed) {
+        $items.Add($item)
+    }
+    return @($items)
+}
+
 function Read-WingetManifestFromGitHub {
     param(
         [Parameter(Mandatory = $true)][string]$Id,
@@ -135,9 +152,9 @@ function Read-WingetManifestFromGitHub {
 
     if ([string]::IsNullOrWhiteSpace($resolvedVersion)) {
         $versionsJson = Invoke-WingetManifestGitHubApi -Endpoint "repos/microsoft/winget-pkgs/contents/$relPath"
-        $entries = @($versionsJson | ConvertFrom-Json)
+        $entries = ConvertFrom-JsonArray -Json $versionsJson
         $versionDirs = @($entries | Where-Object { $_.type -eq 'dir' } | Select-Object -ExpandProperty name)
-        $orderedVersions = Get-SortedWingetVersionNames -Versions $versionDirs
+        $orderedVersions = @(Get-SortedWingetVersionNames -Versions $versionDirs)
         if ($orderedVersions.Count -eq 0) {
             throw "No version directories found for '$Id' in microsoft/winget-pkgs."
         }
@@ -145,7 +162,7 @@ function Read-WingetManifestFromGitHub {
         foreach ($candidateVersion in $orderedVersions) {
             $versionEndpoint = "repos/microsoft/winget-pkgs/contents/$relPath/$candidateVersion"
             $filesJson = Invoke-WingetManifestGitHubApi -Endpoint $versionEndpoint
-            $candidateFiles = @($filesJson | ConvertFrom-Json | Where-Object { $_.type -eq 'file' -and $_.name -match '\.ya?ml$' })
+            $candidateFiles = @(ConvertFrom-JsonArray -Json $filesJson | Where-Object { $_.type -eq 'file' -and $_.name -match '\.ya?ml$' })
             if ($candidateFiles.Count -gt 0) {
                 $resolvedVersion = $candidateVersion
                 $files = $candidateFiles
@@ -156,7 +173,7 @@ function Read-WingetManifestFromGitHub {
     else {
         $versionEndpoint = "repos/microsoft/winget-pkgs/contents/$relPath/$resolvedVersion"
         $filesJson = Invoke-WingetManifestGitHubApi -Endpoint $versionEndpoint
-        $files = @($filesJson | ConvertFrom-Json | Where-Object { $_.type -eq 'file' -and $_.name -match '\.ya?ml$' })
+        $files = @(ConvertFrom-JsonArray -Json $filesJson | Where-Object { $_.type -eq 'file' -and $_.name -match '\.ya?ml$' })
     }
 
     if ($files.Count -eq 0) {

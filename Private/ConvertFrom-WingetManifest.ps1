@@ -339,14 +339,14 @@ function ConvertFrom-WingetManifest {
     $topScope = Resolve-WingetInstallScope -Scope (Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'Scope'))
     $topLocale = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'InstallerLocale')
     $topSwitches = Get-WingetManifestProperty -Map $manifest -Name 'InstallerSwitches'
-    $topSuccessCodes = ConvertTo-WingetSuccessCodesList -Codes (Get-WingetManifestProperty -Map $manifest -Name 'InstallerSuccessCodes')
-    $topReturnCodes = ConvertTo-WingetExpectedReturnCodesList -Entries (Get-WingetManifestProperty -Map $manifest -Name 'ExpectedReturnCodes')
-    $topArpEntries = ConvertTo-WingetAppsAndFeaturesList -Entries (Get-WingetManifestProperty -Map $manifest -Name 'AppsAndFeaturesEntries')
+    $topSuccessCodes = @(ConvertTo-WingetSuccessCodesList -Codes (Get-WingetManifestProperty -Map $manifest -Name 'InstallerSuccessCodes'))
+    $topReturnCodes = @(ConvertTo-WingetExpectedReturnCodesList -Entries (Get-WingetManifestProperty -Map $manifest -Name 'ExpectedReturnCodes'))
+    $topArpEntries = @(ConvertTo-WingetAppsAndFeaturesList -Entries (Get-WingetManifestProperty -Map $manifest -Name 'AppsAndFeaturesEntries'))
     $topProductCode = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'ProductCode')
     $topPackageFamilyName = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'PackageFamilyName')
     $topNestedType = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'NestedInstallerType')
-    $topNestedFiles = ConvertTo-WingetNestedInstallerFilesList -NestedFiles (Get-WingetManifestProperty -Map $manifest -Name 'NestedInstallerFiles')
-    $topDependencies = ConvertTo-WingetPackageDependenciesList -DependenciesNode (Get-WingetManifestProperty -Map $manifest -Name 'Dependencies')
+    $topNestedFiles = @(ConvertTo-WingetNestedInstallerFilesList -NestedFiles (Get-WingetManifestProperty -Map $manifest -Name 'NestedInstallerFiles'))
+    $topDependencies = @(ConvertTo-WingetPackageDependenciesList -DependenciesNode (Get-WingetManifestProperty -Map $manifest -Name 'Dependencies'))
     $topUpgradeBehavior = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'UpgradeBehavior')
     $topElevation = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $manifest -Name 'ElevationRequirement')
 
@@ -394,25 +394,25 @@ function ConvertFrom-WingetManifest {
         }
 
         $hasEntrySuccessCodes = Test-WingetManifestHasProperty -Map $entry -Name 'InstallerSuccessCodes'
-        $successCodes = if ($hasEntrySuccessCodes) {
+        $successCodes = @(if ($hasEntrySuccessCodes) {
             ConvertTo-WingetSuccessCodesList -Codes (Get-WingetManifestProperty -Map $entry -Name 'InstallerSuccessCodes')
         } else {
-            @($topSuccessCodes)
-        }
+            $topSuccessCodes
+        })
 
         $hasEntryReturnCodes = Test-WingetManifestHasProperty -Map $entry -Name 'ExpectedReturnCodes'
-        $returnCodes = if ($hasEntryReturnCodes) {
+        $returnCodes = @(if ($hasEntryReturnCodes) {
             ConvertTo-WingetExpectedReturnCodesList -Entries (Get-WingetManifestProperty -Map $entry -Name 'ExpectedReturnCodes')
         } else {
-            @($topReturnCodes)
-        }
+            $topReturnCodes
+        })
 
         $hasEntryArp = Test-WingetManifestHasProperty -Map $entry -Name 'AppsAndFeaturesEntries'
-        $arpEntries = if ($hasEntryArp) {
+        $arpEntries = @(if ($hasEntryArp) {
             ConvertTo-WingetAppsAndFeaturesList -Entries (Get-WingetManifestProperty -Map $entry -Name 'AppsAndFeaturesEntries')
         } else {
-            @($topArpEntries)
-        }
+            $topArpEntries
+        })
 
         $productCode = Format-WingetManifestScalarString -Value (Get-WingetManifestProperty -Map $entry -Name 'ProductCode')
         $upgradeCode = $null
@@ -449,20 +449,20 @@ function ConvertFrom-WingetManifest {
         $nestedInstallerType = if ($nestedTypeRaw) { $nestedTypeRaw.ToLowerInvariant() } else { $null }
 
         $hasEntryNestedFiles = Test-WingetManifestHasProperty -Map $entry -Name 'NestedInstallerFiles'
-        $nestedFiles = if ($hasEntryNestedFiles) {
+        $nestedFiles = @(if ($hasEntryNestedFiles) {
             ConvertTo-WingetNestedInstallerFilesList -NestedFiles (Get-WingetManifestProperty -Map $entry -Name 'NestedInstallerFiles')
         } else {
-            @($topNestedFiles)
-        }
+            $topNestedFiles
+        })
         $nestedRelativePath = if ($nestedFiles.Count -gt 0) { $nestedFiles[0].RelativeFilePath } else { $null }
 
         $entryDepsRaw = Get-WingetManifestProperty -Map $entry -Name 'Dependencies'
         $hasEntryPkgDeps = ($null -ne $entryDepsRaw) -and (Test-WingetManifestHasProperty -Map $entryDepsRaw -Name 'PackageDependencies')
-        $packageDependencies = if ($hasEntryPkgDeps) {
+        $packageDependencies = @(if ($hasEntryPkgDeps) {
             ConvertTo-WingetPackageDependenciesList -DependenciesNode $entryDepsRaw
         } else {
-            @($topDependencies)
-        }
+            $topDependencies
+        })
 
         $silentSwitchPlausible = $true
         $silentSwitchWarnings = @()

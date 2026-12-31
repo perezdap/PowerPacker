@@ -246,4 +246,37 @@ ReleaseNotes: |
         $localeMap['ReleaseNotes'] | Should -Match '# Release Highlights'
         $localeMap['ReleaseNotes'] | Should -Match '---'
     }
+
+    It "Should parse inline flow mappings and wrapped plain text in the built-in YAML parser" {
+        $inlineYaml = @"
+PackageIdentifier: Contoso.Inline
+PackageVersion: 1.0.0
+PackageName: Contoso Inline
+Publisher: Contoso
+Description: First line of wrapped plain text
+  continued on second line
+Installers:
+- { Architecture: x64, Scope: machine, InstallerType: msi, InstallerUrl: https://downloads.contoso.test/inline-x64.msi, InstallerSha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }
+"@
+
+        $parsedInline = ConvertFrom-WingetManifest -InstallerYaml $inlineYaml -ForceBuiltInYamlParser
+        $parsedInline.Installers.Count | Should -Be 1
+        $parsedInline.Installers[0].Architecture | Should -Be 'x64'
+        $parsedInline.Installers[0].Scope | Should -Be 'machine'
+        $parsedInline.Installers[0].InstallerUrl | Should -Be 'https://downloads.contoso.test/inline-x64.msi'
+
+        $rawMap = ConvertFrom-SimpleYaml -Yaml $inlineYaml -ForceBuiltIn
+        $rawMap['Description'] | Should -Be 'First line of wrapped plain text continued on second line'
+
+        $flowListYaml = @"
+PackageIdentifier: Contoso.FlowList
+PackageVersion: 2.0.0
+Installers: [{ Architecture: arm64, InstallerUrl: https://downloads.contoso.test/flow-arm64.exe, InstallerSha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb }]
+"@
+
+        $parsedFlowList = ConvertFrom-WingetManifest -InstallerYaml $flowListYaml -ForceBuiltInYamlParser
+        $parsedFlowList.Installers.Count | Should -Be 1
+        $parsedFlowList.Installers[0].Architecture | Should -Be 'arm64'
+        $parsedFlowList.Installers[0].InstallerUrl | Should -Be 'https://downloads.contoso.test/flow-arm64.exe'
+    }
 }
